@@ -150,12 +150,11 @@ class Safety(unittest.TestCase):
                     h.install_host_packages()
                 run.assert_called_once()
 
-    def test_rpm_uses_unmodified_installer(self):
+    def test_rpm_uses_checked_offline_transaction(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(h, "DEPS", Path(tmp)), \
-             patch.object(h, "run") as run:
+             patch.object(h, "rpm_packages") as rpm:
             h.install_host_packages()
-            run.assert_called_once_with("bash", h.BASE / "install-host-packages-offline.sh",
-                                        "--install", Path(tmp))
+            rpm.assert_called_once_with(test=False)
 
     def test_pinned_v1_script(self):
         source = ROOT / "scripts/check-single-node-host.sh"

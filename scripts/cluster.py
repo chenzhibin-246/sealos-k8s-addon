@@ -19,6 +19,8 @@ import sys
 import tarfile
 import tempfile
 
+import access
+import profiles
 import k9s_tool
 import reset
 import offline as host
@@ -114,7 +116,7 @@ def inventory():
         ips = [a["address"] for a in status["addresses"] if a["type"] == "InternalIP"]
         require(len(ips) == 1 and ips[0] not in result, "只支持唯一 IPv4 InternalIP 的节点")
         result[ips[0]] = {
-            "ip": ips[0], "name": meta["name"], "machine": status["nodeInfo"]["machineID"],
+            "ip": ips[0], "uid": meta["uid"], "name": meta["name"], "machine": status["nodeInfo"]["machineID"],
             "role": "master" if "node-role.kubernetes.io/control-plane" in meta["labels"] else "worker",
             "ready": any(c["type"] == "Ready" and c["status"] == "True"
                          for c in status["conditions"]),
@@ -261,6 +263,10 @@ def components(nodes):
                     for c in metrics["spec"]["template"]["spec"]["containers"]
                     for a in c.get("args", [])), "Metrics Server 跳过了证书校验")
     get("csidriver", "nfs.csi.k8s.io")
+    registered = {x["metadata"]["name"] for x in get("csinodes")["items"]
+                  if any(d["name"] == "nfs.csi.k8s.io" for d in x["spec"].get("drivers") or [])}
+    if not all(n["name"] in registered for n in nodes.values()):
+        return False
     ds = get("-n", "kube-system", "ds")["items"]
     for name in ("cilium", "cilium-envoy", "kube-proxy", "csi-nfs-node"):
         if not any(d["metadata"]["name"] == name and
@@ -288,7 +294,8 @@ def components(nodes):
     return True
 
 
-def smoke(master, nodes, client_ip):
+def smoke(master, nodes, client_ip, server_ip=None):
+    server_ip = server_ip or master
     ns = "sealos-test-" + secrets.token_hex(6)
     token = ns + "-ok"
     domain = ns + ".invalid"
@@ -300,29 +307,44 @@ def smoke(master, nodes, client_ip):
     def pod(name, address, command):
         return {"apiVersion": "v1", "kind": "Pod",
                 "metadata": {"name": name, "labels": {"app": name}},
-                "spec": {"nodeName": nodes[address]["name"], "restartPolicy": "Never",
+                "spec": {"nodeSelector": {"kubernetes.io/hostname": nodes[address]["name"]},
+                         "tolerations": [{"key": "node-role.kubernetes.io/control-plane",
+                                          "operator": "Exists", "effect": "NoSchedule"}],
+                         "restartPolicy": "Never",
                          "automountServiceAccountToken": False, "terminationGracePeriodSeconds": 1,
                          "containers": [{"name": name, "image": CONTROLLER,
                                          "imagePullPolicy": "Never",
                                          "command": ["/bin/sh", "-ec", command]}]}}
 
     docs = [
-        pod("echo", master, "echo " + shlex.quote(nginx) +
+        pod("echo", server_ip, "echo " + shlex.quote(nginx) +
             " > /tmp/verify.conf; exec nginx -c /tmp/verify.conf -g 'daemon off;'"),
-        pod("client", client_ip, "sleep 240"),
+        pod("client", client_ip, "sleep 480"),
         {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "echo"},
          "spec": {"selector": {"app": "echo"}, "ports": [{"port": 80, "targetPort": 18080}]}},
-        {"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "echo"},
-         "spec": {"ingressClassName": "nginx", "rules": [
+        {"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+         "metadata": {"name": "echo", "annotations": {"nginx.ingress.kubernetes.io/ssl-redirect": "false"}},
+         "spec": {"ingressClassName": "nginx", "tls": [{"hosts": [domain], "secretName": "probe-tls"}],
+                  "rules": [
              {"host": domain, "http": {"paths": [{"path": "/", "pathType": "Prefix",
               "backend": {"service": {"name": "echo", "port": {"number": 80}}}}]}}]}},
     ]
-    print("网络验收", client_ip, "→", master, ns, flush=True)
+    print("网络验收", client_ip, "→", server_ip, ns, flush=True)
+    tls = tempfile.TemporaryDirectory()
+    cert, key = Path(tls.name) / "client.crt", Path(tls.name) / "tls.key"
     kube("create", "namespace", ns)
     try:
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=" + domain, "-addext", "subjectAltName=DNS:" + domain,
+            "-out", cert, "-keyout", key, stderr=sp.DEVNULL)
+        kube("-n", ns, "create", "secret", "tls", "probe-tls", "--cert", cert, "--key", key)
         kube("-n", ns, "create", "-f", "-", input=json.dumps(
             {"apiVersion": "v1", "kind": "List", "items": docs}))
         run("kubectl", "-n", ns, "wait", "pod", "--all", "--for=condition=Ready", "--timeout=90s")
+        for name, addr in (("echo", server_ip), ("client", client_ip)):
+            obj = get("-n", ns, "pod", name)
+            require(obj["spec"]["nodeName"] == nodes[addr]["name"], f"{name} 调度结果不匹配")
+            print("调度通过", name, obj["spec"]["nodeName"], obj["status"]["podIP"])
         target = get("-n", ns, "pod", "echo")["status"]["podIP"]
         kube("-n", ns, "exec", "client", "--", "nslookup", "kubernetes.default.svc.cluster.local")
         curl = ["curl", "--noproxy", "*", "-fsS", "--max-time", "5", "-w", " HTTP=%{http_code}"]
@@ -336,10 +358,15 @@ def smoke(master, nodes, client_ip):
                        if not p["metadata"].get("deletionTimestamp") and
                        p["status"]["phase"] == "Running")
         require(ingress in nodes, "Ingress 所在节点不在本集群")
-        for url in (f"http://{ingress}:80", f"http://{client_ip}:30080"):
-            wait_for(url, lambda: read(*curl, "-H", "Host: " + domain, url) == expected, 60)
-            print("HTTP 200", url)
+        edge = server_ip if client_ip == master else client_ip
+        for dst, port in ((ingress, 80), (edge, 30080), (ingress, 443), (edge, 30443)):
+            scheme = "https" if port in (443, 30443) else "http"
+            url = f"{scheme}://{domain}:{port}/"
+            cmd = [*curl, "--resolve", f"{domain}:{port}:{dst}", "--cacert", cert, url]
+            wait_for(url, lambda: read(*cmd, stderr=sp.DEVNULL) == expected, 60)
+            print(scheme.upper(), "200", dst, port, "已核对响应与域名")
     finally:
+        tls.cleanup()
         run("kubectl", "delete", "namespace", ns, "--timeout=120s")
 
 
@@ -361,6 +388,8 @@ def verify(ip, tests=()):
         print("本机尚未安装本包的 K9s，可使用 install-k9s 单独安装")
     for client in tests:
         smoke(ip, nodes, client)
+        if client != ip:
+            smoke(ip, nodes, ip, client)
     print("验收通过", len(nodes), "个节点", flush=True)
 
 
@@ -433,6 +462,8 @@ def remote(node, master, action):
     cmd = ["python3", "-B", node["stage"] + "/scripts/offline.py", action, node["ip"], master]
     if action != "check":
         cmd.append(node["machine"])
+    if action == "tls" and node.get("worker_admin_sha"):
+        cmd.extend(["--worker-admin-sha", node["worker_admin_sha"]])
     if action == "check":
         try:
             result = read(*ssh(node["ip"], cmd), timeout=300)
@@ -450,12 +481,16 @@ def remote(node, master, action):
 
 def stage(master, node, names):
     ip = node["ip"]
+    fingerprint = read(*ssh(ip, ["sh", "-ec",
+        '. /etc/os-release; printf "%s\\n" "$ID" "$VERSION_ID" "$(uname -m)"']), timeout=30)
+    root, packages = profiles.select(KIT, fingerprint)
+    sources = [name for name in names if not name.startswith("host-packages/")]
     folder = read(*ssh(ip, ["mktemp", "-d", "/var/tmp/sealos-join.XXXXXXXXXX"]))
     require(re.fullmatch(r"/var/tmp/sealos-join\.[a-zA-Z0-9]{10}", folder),
             "远端临时目录异常")
     node["stage"] = folder
     # Only transfer explicit artifact paths. Never include SSH keys or kubeconfigs.
-    with sp.Popen(["tar", "-C", KIT, "-cf", "-", "--", *names], stdout=sp.PIPE) as src:
+    with sp.Popen(["tar", "-cf", "-", "-C", KIT, *sources, "-C", root, *packages], stdout=sp.PIPE) as src:
         try:
             run(*ssh(ip, ["tar", "-C", folder, "-xf", "-"]), stdin=src.stdout, timeout=900)
         finally:
@@ -475,6 +510,20 @@ def cleanup(targets):
                 print("未清理本次暂存目录", node["ip"], folder, file=sys.stderr)
 
 
+def finalize_kubelet(who, ip, role):
+    # A kubelet restarted before its first serving certificate is issued
+    # abandons that CSR. Complete the current handshake before changing DNS.
+    enabled = read(*ssh(who["ip"], ["awk", "/^serverTLSBootstrap:/ {print $2}",
+                                     "/var/lib/kubelet/config.yaml"]), timeout=30)
+    if enabled == "true":
+        print("先验证运行中的 kubelet 证书", who["ip"], flush=True)
+        serving(who)
+    if role == "worker":
+        who["worker_admin_sha"] = host.digest(Path(CONFIG))
+    remote(who, ip, "tls")
+    serving(who)
+
+
 def finish_add(ip, job, retry=False):
     uid, nodes = guard(ip)
     require(job["uid"] == uid and job["master"] == ip, "扩容记录与当前集群不一致")
@@ -485,15 +534,21 @@ def finish_add(ip, job, retry=False):
     for who in job["targets"]:
         if retry:
             remote(who, ip, "images")
-        remote(who, ip, "tls")
-        serving(who)
+        finalize_kubelet(who, ip, job["role"])
+        if job["role"] == "worker":
+            obj = get("node", who["name"])
+            label = "node-role.kubernetes.io/worker"
+            if label not in obj["metadata"]["labels"]:
+                kube("label", "node", who["name"], label + "=worker",
+                     "--resource-version=" + obj["metadata"]["resourceVersion"])
+            print("Worker 角色已核对", who["ip"])
     run("kubectl", "wait", "nodes", "--all", "--for=condition=Ready", "--timeout=10m")
     verify(ip, [who["ip"] for who in job["targets"]])
     PENDING.unlink()
     cleanup(job["targets"])
 
 
-def add(ip, addresses, role, plan):
+def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
     require(not PENDING.exists(), "有未完成的扩容，请检查后运行 finish-add")
     require(not (STATE / "bootstrap.pending.json").exists(), "请先完成首节点安装验收")
     uid, nodes = guard(ip)
@@ -510,6 +565,10 @@ def add(ip, addresses, role, plan):
             "请先启用集群 kubelet serving TLS bootstrap")
     names = host.files_to_send()
     verify(ip)
+    if bootstrap_key or fingerprint:
+        require(bootstrap_key and fingerprint and len(addresses) == 1 and not plan,
+                "首次 SSH 认证请对单台主机同时传入 --bootstrap-key 和 --host-fingerprint，不支持 --plan")
+        access.bootstrap(ip, addresses[0], bootstrap_key, fingerprint, ssh, append_line)
     cmd = add_command(role, addresses)
     targets = [{"ip": addr} for addr in addresses]
     job = {"uid": uid, "master": ip, "role": role, "targets": targets}
@@ -572,42 +631,61 @@ def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("check", "install", "resume", "verify", "install-k9s",
-                 "add-master", "add-worker", "finish-add", "reset", "reinstall"):
+                 "add-master", "add-worker", "finish-add", "remove-worker", "reset", "reinstall"):
         sub = actions.add_parser(name)
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
         if name in ("reset", "reinstall"):
             sub.add_argument("--plan", "--dry-run", action="store_true", help="预演并显示目标集群 UID")
             sub.add_argument("--expect-cluster-uid", help="确认要删除的 kube-system UID")
             sub.add_argument("--allow-storage-loss", action="store_true", help="允许删除带有 PV/PVC 的集群")
+        if name == "remove-worker":
+            sub.add_argument("--ip", type=ipv4, required=True, help="单个待移除 Worker 的内网 IP")
+            sub.add_argument("--plan", "--dry-run", action="store_true", help="预演并核对节点 UID")
+            sub.add_argument("--cancel", action="store_true", help="核实尚未删除后，撤销本次封锁")
+            sub.add_argument("--expect-node-uid", help="确认本次移除的 Worker UID")
         if name.startswith("add-"):
+            sub.add_argument("--bootstrap-key", type=Path, help="可选，目标节点初始登录密钥的本地路径")
+            sub.add_argument("--host-fingerprint", help="可选，云控制台核验过的 Ed25519 SHA256 指纹")
             sub.add_argument("--ips", nargs="+", type=ipv4, required=True)
             sub.add_argument("--plan", action="store_true", help="暂存、核验后清理，不安装或加节点")
         if name == "install-k9s":
             sub.add_argument("--replace", action="store_true", help="备份并替换 /usr/local/bin/k9s")
         if name == "verify":
+            sub.add_argument("--k9s-ui", action="store_true", help="核对只读 K9s 节点和系统 Pod 界面")
             sub.add_argument("--smoke", action="store_true", help="创建临时资源逐节点验证数据路径")
     args = parser.parse_args()
     host.linux()
     ip = args.master_ip
     if args.action == "verify":
         verify(ip, list(guard(ip)[1]) if args.smoke else [])
+        if args.k9s_ui:
+            k9s_tool.verify_view("nodes", [n["name"] for n in inventory().values()], CONFIG)
+            pods = [p["metadata"]["name"] for p in get("pods", "-A")["items"]
+                    if p["metadata"]["namespace"] in ("kube-system", "ingress-nginx")
+                    and not p["metadata"].get("deletionTimestamp") and p["status"]["phase"] == "Running"]
+            k9s_tool.verify_view("pods", pods, CONFIG)
         return
     if args.action == "check":
         install(ip, check=True)
         return
     with open("/run/sealos-k8s-addon.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        import removal
+        require(not removal.JOURNAL.exists() or args.action == "remove-worker",
+                "有未完成的 Worker 移除，先检查成员状态并以原参数继续")
         if args.action in ("reset", "reinstall"):
             reset_or_reinstall(args)
         elif reset.JOURNAL.exists():
             raise RuntimeError("有未完成的 reset，请先用原始 UID 完成清理")
+        elif args.action == "remove-worker":
+            removal.remove(ip, args.ip, args.expect_node_uid, args.plan, args.cancel)
         elif args.action == "install-k9s":
             guard(ip)
             k9s_tool.install(replace=args.replace)
         elif args.action == "finish-add":
             finish_add(ip, json.loads(PENDING.read_text()), retry=True)
         elif args.action.startswith("add-"):
-            add(ip, args.ips, args.action[4:], args.plan)
+            add(ip, args.ips, args.action[4:], args.plan, args.bootstrap_key, args.host_fingerprint)
         else:
             install(ip, resume=args.action == "resume")
 

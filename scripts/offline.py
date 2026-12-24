@@ -191,18 +191,44 @@ def preflight(ip, master=None):
         run("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o",
             "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
             "--no-install-recommends", "-s", "install", *debs)
+    else:
+        rpm_packages(test=True)
     if master:
+        resolver()
         for port in (6443, 5000):
             with socket.create_connection((ipv4(master), port), timeout=6):
                 print(f"已连接首台控制面 {master}:{port}")
     return who
 
 
+def rpm_packages(test):
+    verify_files(DEPS, host=True)
+    packages = sorted((DEPS / "packages").glob("*.rpm"))
+    require(packages and shutil.which("rpmkeys") and shutil.which("dnf"), "缺少 RPM 或 DNF 工具")
+    installed = set(read("rpm", "-qa", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n").splitlines())
+    names = {s.split()[0] for s in installed}
+    new = []
+    for path in packages:
+        sig = read("rpmkeys", "--checksig", path)
+        require(sig.endswith("digests signatures OK"), f"RPM 缺少可信签名 {path.name}")
+        spec = read("rpm", "-qp", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}", path)
+        if spec not in installed:
+            require(spec.split()[0] not in names, f"拒绝替换现有系统包，请匹配目标镜像 {spec}")
+            new.append(path)
+    print("RPM 签名已核对", len(packages), "待安装", len(new), flush=True)
+    if new:
+        cmd = ["dnf", "--noplugins", "--disablerepo=*", "--setopt=install_weak_deps=False",
+               "--setopt=localpkg_gpgcheck=True", "-y"]
+        if test:
+            cmd.append("--setopt=tsflags=test")
+        run(*cmd, "install", *new)
+
+
 def install_host_packages():
     cmd = ("bash", BASE / "install-host-packages-offline.sh", "--install", DEPS)
     debs = sorted((DEPS / "packages").glob("*.deb"))
     if not debs:
-        run(*cmd)
+        rpm_packages(test=False)
         return
     # Jammy's APT --no-download skips even the file transport. Supply the
     # verified archives in a private cache, using the version *with* its epoch.
@@ -269,12 +295,44 @@ def bootstrap_yaml(text):
     return text.rstrip() + "\n" + field + "\n"
 
 
-def local_tls():
+def resolver(paths=("/run/systemd/resolve/resolv.conf", "/etc/resolv.conf")):
+    for name in paths:
+        path = Path(name)
+        if not path.is_file():
+            continue
+        servers = re.findall(r"^\s*nameserver\s+(\S+)", path.read_text(), re.M)
+        if servers and all(not ipaddress.ip_address(s).is_loopback for s in servers):
+            return name
+    raise RuntimeError("缺少可供 Pod 使用的非回环 DNS 解析器")
+
+
+def node_config(text, path):
+    text = bootstrap_yaml(text)
+    fields = re.findall(r"^resolvConf:(.*)$", text, re.M)
+    require(len(fields) <= 1, "重复的 resolvConf")
+    if not fields:
+        return text.rstrip() + "\nresolvConf: " + path + "\n"
+    old = fields[0].strip().strip("'\"")
+    require(old in ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"),
+            "拒绝覆盖自定义 kubelet DNS 路径")
+    return re.sub(r"^resolvConf:.*$", "resolvConf: " + path, text, flags=re.M)
+
+
+def local_tls(adapt_dns=False):
     cfg = Path("/var/lib/kubelet/config.yaml")
     require(cfg.is_file() and not cfg.is_symlink(), "找不到标准 kubelet 配置")
     old = cfg.read_text()
-    new = bootstrap_yaml(old)
+    new = node_config(old, resolver()) if adapt_dns else bootstrap_yaml(old)
+    if adapt_dns:
+        print("目标 kubelet", next(x for x in new.splitlines() if x.startswith("resolvConf:")))
     if old != new:
+        backup = cfg.with_name("config.before-sealos-" + digest(cfg)[:16] + ".yaml")
+        if not backup.exists():
+            with backup.open("x") as dst:
+                backup.chmod(0o600)
+                dst.write(old)
+        require(not backup.is_symlink() and backup.read_text() == old, "kubelet 配置备份异常")
+        print("已备份 kubelet 配置", backup)
         with tempfile.NamedTemporaryFile(mode="w", dir=cfg.parent, delete=False) as dst:
             dst.write(new)
         os.replace(dst.name, cfg)
@@ -331,12 +389,23 @@ def import_images():
     check_images()
 
 
+def drop_admin_copy(expected, check_only=False):
+    cfg = Path("/root/.kube/config")
+    require(cfg.resolve() == cfg, "拒绝修改链接 kubeconfig")
+    if cfg.exists():
+        require(cfg.is_file() and digest(cfg) == expected, "发现不同的 kubeconfig，保留并停止")
+        if not check_only:
+            cfg.unlink()
+            print("已清除 Sealos 自动写入的同摘要管理员配置副本")
+
+
 def remote_main():
     parser = argparse.ArgumentParser(description="内部节点操作，由首个 Master 调用")
     parser.add_argument("action", choices=["check", "prepare", "images", "tls"])
     parser.add_argument("ip", type=ipv4)
     parser.add_argument("master", type=ipv4)
     parser.add_argument("machine", nargs="?")
+    parser.add_argument("--worker-admin-sha")
     args = parser.parse_args()
     linux()
     who = identity(args.ip)
@@ -352,7 +421,13 @@ def remote_main():
         verify_files(BASE)
         import_images()
     else:
-        local_tls()
+        if args.worker_admin_sha:
+            drop_admin_copy(args.worker_admin_sha)
+        local_tls(adapt_dns=True)
+        for service in ("kubelet", "containerd", "image-cri-shim"):
+            run("systemctl", "is-active", "--quiet", service)
+            run("systemctl", "is-enabled", "--quiet", service)
+        require(read("sysctl", "-n", "net.ipv4.ip_forward") == "1", "转发配置异常")
 
 
 if __name__ == "__main__":
