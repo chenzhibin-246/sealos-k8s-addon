@@ -86,7 +86,7 @@ def build(args):
         kit = Path(tmp) / "sealos-kit"
         scripts = kit / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("cluster.py", "offline.py", "k9s_tool.py"):
+        for name in ("cluster.py", "offline.py", "k9s_tool.py", "reset.py", "reset_network.py"):
             shutil.copyfile(ROOT / "scripts" / name, scripts / name)
         shutil.copyfile(ROOT / "README.md", kit / "README.md")
         prepare_k9s(kit / "tools", args.k9s_archive, args.download)
