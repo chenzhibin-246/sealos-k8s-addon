@@ -18,7 +18,7 @@ sha256sum -c sealos-kit-amd64.tar.sha256 &&
 ### 适用范围
 
 - 默认系统依赖对应 Ubuntu Server 22.04、x86_64 云主机。使用 systemd、Python 3.9+ 标准库、Bash、OpenSSH 服务端和客户端、OpenSSL、curl、tar、iproute2、iptables、kmod、procps 和系统包管理器。要求 root 私钥登录 TCP 22，首台主机允许经私网 IP 连接自身。脚本不修改 sshd 策略。
-- 所有节点均使用同一套主机检查，至少 2 核、2 GiB，实际运行全部组件应留出更多内存。关闭 swap，校准时间，检查 Cilium 内核能力，留足镜像、容器和日志空间。脚本不清盘、不清除历史集群，也不修改云安全组。
+- 所有节点均使用同一套主机检查，至少 2 核、2 GiB，实际运行全部组件应留出更多内存。关闭 swap，校准时间，检查 Cilium 内核能力，留足镜像、容器和日志空间。初装入口不会清除历史集群或修改云安全组。主动销毁集群请使用下文的 reset 或 reinstall。
 - 使用彼此可达且与 Pod 段 `100.64.0.0/10`、Service 段 `10.96.0.0/22` 无冲突的 RFC 1918 IPv4。核对云 DNS 路由，特别是解析器位于 Pod 段内的环境。多网卡主机先确认默认路由、Kubernetes InternalIP 和准备使用的地址一致。
 - 目标节点安装不需要访问公网。依赖包必须匹配目标系统镜像。最小化镜像可能缺少标准工具或其他传递依赖，先用 `check` 确认。保留主机已有的基础工具，不自动替换系统版本。
 
@@ -39,6 +39,36 @@ sha256sum -c sealos-kit-amd64.tar.sha256 &&
 | ingress-nginx | Chart 4.15.1，hostNetwork 80/443，NodePort 30080/30443 |
 | metrics-server | Chart 3.13.1，保留 kubelet TLS 验证 |
 | CSI Driver NFS | Chart 4.13.6，只安装驱动及客户端。自行提供 NFS Server、共享目录及 StorageClass |
+
+## 一键清理和离线重装
+
+**两个操作都会删除整个集群、工作负载、证书和 etcd 数据。重装后旧 kubeconfig 失效。** 适用于本项目部署的 Ubuntu 22.04 amd64 专用单 Master 主机，要求 API、SSH 自连接、Cilium 和 kube-proxy 在清理前可用。已有多个节点时拒绝执行。请事先备份需要保留的数据。
+
+在首台 Master 的完整解压目录操作，使用 root。先预演，核对目标 IP、kube-system UID、存储数量和拟卸载的依赖。预演会临时复制并验证卸载工具，不删除集群。将示例 IP 和 UID 替换为此次确认的值。以下两条执行命令**二选一**。
+
+```bash
+cd /opt/sealos-kit
+python3 scripts/cluster.py reset --master-ip 192.168.7.10 --plan
+```
+
+只清理，完成后保留离线包，主机可直接重新执行 install。
+
+```bash
+python3 scripts/cluster.py reset --master-ip 192.168.7.10 --expect-cluster-uid 11111111-2222-3333-4444-555555555555
+```
+
+从正在运行的旧集群直接重装。预演可用 `reinstall --master-ip 192.168.7.10 --plan`。新集群验收成功后会显示新旧 UID。
+
+```bash
+python3 scripts/cluster.py reinstall --master-ip 192.168.7.10 --expect-cluster-uid 11111111-2222-3333-4444-555555555555
+```
+
+- 执行时必须传已核对的原始 UID。不要在命令中动态读取当前 UID，否则误重放命令可能删除新集群。存在 PV 或 PVC 时默认停止。仅在核对外部存储、备份和回收策略并接受数据丢失后，才可额外传 `--allow-storage-loss`。脚本不会擦除外部 NFS 服务端。存在活动 NFS 挂载时仍需先安全卸载。
+- 使用当前完整包内的镜像、Chart、系统依赖和 K9s。只拿到旧版 v1.1.1 包时没有这两个新入口。可用下文打包器制作新完整包，或将本版本增量包校验后解压，复用已有的同版原始制品目录。保留活动交付目录及原始归档，避免把制品放到待清理路径中。
+- 清理前检查集群身份、节点数、离线摘要、容器数据、IPVS、挂载、网络命名空间及 APT 模拟结果。暂存并核验已固定版本的 kube-proxy、Cilium 和 ipset 工具。检测到其他运行时、非集群服务或未知数据时停止，需人工核实归属。
+- 原始 reset-k8s 确认 Sealos 已完成卸载后，自动处理已知残留。清理 CNI、BPF、IPVS、集群专用规则、容器和日志目录、Kubernetes 配置、Sealos 状态、包内 CLI、部署专用 SSH 记录。保留登录凭据和 K9s 用户设置。仅恢复本流程明确管理的主机项，不重装操作系统。
+- 新安装在 `/var/lib/sealos-k8s-setup/host-before.json` 记录原有依赖、工具和转发及临时端口范围。旧版无记录时根据 APT 历史和本地包版本判断 6 项依赖的归属，没有依据则保留。旧版默认按专用主机处理同版工具和部署密钥，恢复 IPv4 转发关闭以及临时端口范围 32768–60999。
+- 只有清理验收成功才进入正常的离线 install。若卸载后仍留有 `/var/lib/sealos-k8s-reset/pending.json`，排除报错后以相同 IP 和原 UID 重试原命令，脚本只继续清理已确认卸载的集群，禁止重复调用 Sealos reset。若已进入新集群安装且留下 bootstrap.pending.json，请按下文使用 resume。不要删除锁文件或跳过身份检查。
 
 ## 在已有集群上单独安装或升级 K9s
 

@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 
 import k9s_tool
+import reset
 import offline as host
 from offline import (KIT, BASE, BUNDLE, CHECK, KEY, STATE, identity, ipv4,
                      read, require, run, wait_for)
@@ -374,9 +375,13 @@ def install(ip, resume=False, check=False):
         if check:
             print("预检完成，未安装或修改主机")
             return
+        before = reset.baseline(ip)
         host.prepare(ip)
         self_ssh(ip)
         STATE.mkdir(mode=0o700, exist_ok=True)
+        if before is not None:
+            with (STATE / reset.ORIGIN.name).open("x") as f:
+                json.dump(before, f)
         with marker.open("x") as f:
             json.dump(identity(ip), f)
     else:
@@ -540,13 +545,40 @@ def add(ip, addresses, role, plan):
     finish_add(ip, job)
 
 
+def reset_or_reinstall(args):
+    ip, expected = args.master_ip, args.expect_cluster_uid
+    require(args.plan or expected, "先使用 --plan 核对目标，再传 --expect-cluster-uid 确认删除")
+    if reset.JOURNAL.exists():
+        reset.pending(ip, expected, args.plan)
+    else:
+        uid, nodes = guard(ip)
+        require(len(nodes) == 1 and nodes[ip]["role"] == "master", "仅支持单 Master 集群重置")
+        require(expected is None or expected == uid, "目标集群 UID 不匹配，未执行清理")
+        volumes = get("pv")["items"] + get("pvc", "-A")["items"]
+        print("目标 Master", ip, "kube-system UID", uid, "PV/PVC 总计", len(volumes),
+              "将删除集群、工作负载和 etcd 数据", flush=True)
+        require(not volumes or args.plan or args.allow_storage_loss,
+                "存在 PV/PVC，拒绝清理。核对备份和存储回收策略后才可使用 --allow-storage-loss")
+        reset.execute(ip, uid, get("svc", "-A")["items"], args.plan, args.allow_storage_loss)
+    if not args.plan and args.action == "reinstall":
+        print("开始离线重装", flush=True)
+        install(ip)
+        current, _ = guard(ip)
+        require(current != expected, "新集群 UID 未改变")
+        print("reinstall 完成，原 UID", expected, "新 UID", current)
+
+
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("check", "install", "resume", "verify", "install-k9s",
-                 "add-master", "add-worker", "finish-add"):
+                 "add-master", "add-worker", "finish-add", "reset", "reinstall"):
         sub = actions.add_parser(name)
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
+        if name in ("reset", "reinstall"):
+            sub.add_argument("--plan", "--dry-run", action="store_true", help="预演并显示目标集群 UID")
+            sub.add_argument("--expect-cluster-uid", help="确认要删除的 kube-system UID")
+            sub.add_argument("--allow-storage-loss", action="store_true", help="允许删除带有 PV/PVC 的集群")
         if name.startswith("add-"):
             sub.add_argument("--ips", nargs="+", type=ipv4, required=True)
             sub.add_argument("--plan", action="store_true", help="暂存、核验后清理，不安装或加节点")
@@ -565,7 +597,11 @@ def cli():
         return
     with open("/run/sealos-k8s-addon.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.action == "install-k9s":
+        if args.action in ("reset", "reinstall"):
+            reset_or_reinstall(args)
+        elif reset.JOURNAL.exists():
+            raise RuntimeError("有未完成的 reset，请先用原始 UID 完成清理")
+        elif args.action == "install-k9s":
             guard(ip)
             k9s_tool.install(replace=args.replace)
         elif args.action == "finish-add":
