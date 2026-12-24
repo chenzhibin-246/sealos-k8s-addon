@@ -358,6 +358,31 @@ class Workflow(unittest.TestCase):
                 c.PENDING.unlink()
             self.assertEqual(finish.call_count, 2)
 
+    def test_temporary_image_error_retries_only_after_sealos(self):
+        def run_remote(node, master, action):
+            self.events.append("remote-" + action)
+            if action == "images":
+                raise c.sp.CalledProcessError(75, "ssh")
+
+        with patch.object(c, "remote", side_effect=run_remote), patch.object(c, "finish_add") as finish:
+            c.add(IP, ["192.168.7.20"], "worker", False)
+            finish.assert_called_once()
+            self.assertTrue(finish.call_args.kwargs["retry"])
+            self.assertEqual(sum(isinstance(e, tuple) and e[:2] == ("sealos", "add")
+                                 for e in self.events), 1)
+            self.assertLess(self.events.index("remote-dns-start"), self.events.index("remote-images"))
+
+    def test_other_image_errors_preserve_journal(self):
+        def run_remote(node, master, action):
+            if action == "images":
+                raise c.sp.CalledProcessError(1, "ssh")
+
+        with patch.object(c, "remote", side_effect=run_remote), patch.object(c, "finish_add") as finish:
+            with self.assertRaises(c.sp.CalledProcessError):
+                c.add(IP, ["192.168.7.20"], "worker", False)
+            finish.assert_not_called()
+            self.assertTrue(c.PENDING.is_file())
+
     def test_finish_requires_exact_node(self):
         job = {"uid": "uid1", "master": IP, "role": "worker", "targets": [NODE]}
         with self.assertRaises(RuntimeError):

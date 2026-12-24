@@ -1,6 +1,7 @@
 """共享的离线节点操作。只在本机执行，由 cluster.py 协调。"""
 import argparse
 from contextlib import contextmanager
+import errno
 import hashlib
 import ipaddress
 import json
@@ -54,8 +55,17 @@ def run(*cmd, capture=False, sealos_log=False, **kwargs):
         return
     if capture:
         kwargs["stdout"] = sp.PIPE
-    result = sp.run(cmd, text=True, check=True, **kwargs)
-    return result.stdout.strip() if capture else None
+    # execve(2) can race Sealos writing its binaries. ETXTBSY means that
+    # exec never started, so even a non-idempotent command hasn't run yet.
+    for attempt in range(9):
+        try:
+            result = sp.run(cmd, text=True, check=True, **kwargs)
+            return result.stdout.strip() if capture else None
+        except OSError as exc:
+            if exc.errno != errno.ETXTBSY or cmd[0] not in ("ctr", "crictl") or attempt == 8:
+                raise
+            print(f"{cmd[0]} 正在写入，等待后重试 {attempt + 1}/8", flush=True)
+            time.sleep(min(0.25 * 2**attempt, 4))
 
 
 def read(*cmd, **kwargs):
@@ -195,6 +205,7 @@ def preflight(ip, master=None):
         rpm_packages(test=True)
     if master:
         resolver()
+        require(not os.path.lexists(DNS_DROPIN), "已存在同名 kubelet DNS 配置，停止扩容")
         for port in (6443, 5000):
             with socket.create_connection((ipv4(master), port), timeout=6):
                 print(f"已连接首台控制面 {master}:{port}")
@@ -318,6 +329,32 @@ def node_config(text, path):
     return re.sub(r"^resolvConf:.*$", "resolvConf: " + path, text, flags=re.M)
 
 
+DNS_DROPIN = Path("/run/systemd/system/kubelet.service.d/91-sealos-bootstrap-dns.conf")
+DNS_OVERRIDE = ('[Service]\nEnvironment="KUBELET_CONFIG_ARGS=--config=/var/lib/kubelet/config.yaml '
+                '--resolv-conf=/etc/resolv.conf"\n')
+
+
+def bootstrap_dns(enable):
+    """Override only the config argument during first startup on non-resolved hosts."""
+    path = DNS_DROPIN
+    require(path.resolve() == path and not path.is_symlink(), "拒绝修改链接 DNS 配置")
+    if enable:
+        if resolver() != "/etc/resolv.conf":
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x") as f:
+            f.write(DNS_OVERRIDE)
+        print("已在 kubelet 首次启动前设置本机 /etc/resolv.conf")
+    elif path.exists():
+        require(path.is_file() and path.stat().st_uid == 0 and path.read_text() == DNS_OVERRIDE,
+                "临时 kubelet DNS 配置已变化")
+        path.unlink()
+        print("已移除启动时的临时 DNS 配置")
+    else:
+        return
+    run("systemctl", "daemon-reload")
+
+
 def local_tls(adapt_dns=False):
     cfg = Path("/var/lib/kubelet/config.yaml")
     require(cfg.is_file() and not cfg.is_symlink(), "找不到标准 kubelet 配置")
@@ -380,8 +417,14 @@ def import_cilium():
 
 
 def import_images():
-    wait_for("containerd", lambda: shutil.which("ctr") and
-             read("ctr", "-n", "k8s.io", "version", timeout=10, stderr=sp.DEVNULL), 900)
+    def ready():
+        if not (shutil.which("ctr") and shutil.which("crictl") and
+                Path("/run/containerd/containerd.sock").is_socket()):
+            return False
+        version = read("ctr", "-n", "k8s.io", "version", timeout=10, stderr=sp.DEVNULL)
+        return "Server:" in version and read("crictl", "version", timeout=10, stderr=sp.DEVNULL)
+
+    wait_for("containerd 和 CRI", ready, 900)
     import_cilium()
     for name in IMAGES:
         run("ctr", "-n", "k8s.io", "images", "import", BUNDLE / "images" / (name + ".tar"),
@@ -401,7 +444,7 @@ def drop_admin_copy(expected, check_only=False):
 
 def remote_main():
     parser = argparse.ArgumentParser(description="内部节点操作，由首个 Master 调用")
-    parser.add_argument("action", choices=["check", "prepare", "images", "tls"])
+    parser.add_argument("action", choices=["check", "prepare", "images", "tls", "dns-start", "dns-stop"])
     parser.add_argument("ip", type=ipv4)
     parser.add_argument("master", type=ipv4)
     parser.add_argument("machine", nargs="?")
@@ -417,9 +460,17 @@ def remote_main():
         if args.action == "prepare":
             prepare(args.ip)
         print(json.dumps(who))
+    elif args.action in ("dns-start", "dns-stop"):
+        bootstrap_dns(args.action == "dns-start")
     elif args.action == "images":
         verify_files(BASE)
-        import_images()
+        try:
+            import_images()
+        except OSError as exc:
+            if exc.errno != errno.ETXTBSY:
+                raise
+            print("运行时工具持续写入，待 Sealos 完成后重试", file=sys.stderr)
+            sys.exit(75)
     else:
         if args.worker_admin_sha:
             drop_admin_copy(args.worker_admin_sha)

@@ -15,6 +15,17 @@ sha256sum -c sealos-kit-amd64.tar.sha256 &&
 
 请使用空目录解包。`install` 自动执行预检。若只想查看检查结果，先在解包目录执行 `python3 scripts/cluster.py check --master-ip 192.168.7.10`。检查命令不安装软件、不初始化集群。已有集群请使用 `verify`，不要执行 `install`。
 
+### 从 GitHub Release 断点续传
+
+在可联网的备料机使用仓库中的 `scripts/fetch-kit.py`。从可信渠道核实版本和附件 SHA256 后，在空目录运行。默认下载完整包，`--overlay` 选择增量包。示例是历史制品的下载校验，新功能需使用包含本次修改的构建。
+
+```bash
+python3 /path/to/scripts/fetch-kit.py --version v1.3.0 --jobs 8 \
+  --sha256 d5dbc800547312de001e0b1a0325b928f22d19a8ac6c2ae9da3882b772af82fc
+```
+
+下载器检查发布校验文件、HTTPS 分段范围和合并后的完整摘要。失败后重跑相同命令可续传。保留两倍归档大小的空间。目标主机离线安装不调用下载器。
+
 ### 适用范围
 
 - 混合包面向 Ubuntu Server 22.04 和 Rocky Linux 9.0 x86_64。已实测 Ubuntu 首台 Master 和 Rocky 9.0 Worker。单机 reset/reinstall 的适用范围不变。使用 systemd、Python 3.9+ 标准库、Bash、OpenSSH 服务端和客户端、OpenSSL、curl、tar、iproute2、iptables、kmod、procps 和系统包管理器。要求 root 私钥登录 TCP 22，首台主机允许经私网 IP 连接自身。脚本不修改 sshd 策略。
@@ -158,6 +169,32 @@ python3 scripts/cluster.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.2
 - 先 cordon、drain 并再次核对，随后仅调用 `sealos delete --nodes`。确认两侧清单已一致移除目标后才清理残留并验收剩余节点。Rocky 旧版 nft 的兼容处理仅限 IPVS 已清空、没有原生 kube-proxy 表且报错符合已知版本问题的情况，收尾仍检查规则、接口和 BPF。
 - 若保留 `/var/lib/sealos-k8s-setup/remove.pending.json`，先检查节点、Clusterfile 和日志。两侧都已移除时用原命令继续收尾，不重复调用删除。若删除尚未开始、成员与工作负载均未变，在原命令末尾增加 `--cancel` 核验并恢复调度。若只完成部分步骤，保留现场，切勿手工删除任务记录或使用全局 reset。
 
+### 移除 Worker 后重装 Master 并自动重新加入
+
+仅用于计划重建的专用集群。先从 `remove-worker --plan` 核对 Worker UID、集群 UID 和 IP，确认所有节点上没有需要保留的数据。三步会删除旧集群和工作负载。不要把示例 UID 用于实际操作，不要在执行时自动取当前 UID 作为删除确认值。
+
+```bash
+set -eu
+cd /opt/sealos-kit
+master=192.168.7.10
+worker=192.168.7.20
+: "${WORKER_UID:?填入预演已核对的 Worker UID}"
+: "${CLUSTER_UID:?填入已核对的 kube-system UID}"
+python3 -B -u scripts/cluster.py remove-worker --master-ip "$master" --ip "$worker" \
+  --expect-node-uid "$WORKER_UID" --prepare-rejoin </dev/null
+python3 -B -u scripts/cluster.py reinstall --master-ip "$master" \
+  --expect-cluster-uid "$CLUSTER_UID" </dev/null
+python3 -B -u scripts/cluster.py add-worker --master-ip "$master" --ips "$worker" </dev/null
+python3 -B -u scripts/cluster.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
+```
+
+- 普通移除不生成额外凭据。计划重加时，在移除预演和执行中加 `--prepare-rejoin`。所有 Worker 均移除后才能重装。要求原 SSH 信任可用、OpenSSH 支持 restrict 和 expiry-time，且两机时间准确。
+- 移除完成后为该 Worker 单独生成 Ed25519 临时密钥，私钥只存于 Master 的 root 专用目录 `/root/.ssh/sealos-rejoin-<IP>/`。授权仅允许首台 Master 来源，禁用转发和 PTY，按 Worker 本地时间两小时后失效。它仍是特权登录凭据，请保护好 Master。重装前自动实测登录，剩余不到 15 分钟则停止。重装照常删除原部署私钥并生成新密钥。
+- `add-worker` 检验已信任的主机密钥、地址和 machine-id，验证新部署私钥确实可登录后，才从 Worker 回收原部署公钥和临时授权并删除本地临时目录。遗留的更早部署公钥可以在移除时用 `--retire-key SHA256:完整指纹` 显式指定，可重复。只匹配原 Master IP、固定授权选项、Ed25519、sealos-default 注释及已核实指纹，不触碰普通登录密钥。不要将云主机登录密钥作为回收目标。
+- 已准备重加时不支持 `add-worker --plan`。超时后用可信的 `--bootstrap-key` 和 `--host-fingerprint` 重新授权。若取消重加，请核实 job.json 中对应的临时公钥后撤销该行并清理专用临时目录。时间限制只自动失效授权，不会替代文件清理。
+- 非 systemd-resolved 节点在首次启动前用临时 systemd 配置选择本地解析器。入群后移除临时配置，持久设置仅写入本机 kubelet。等待 containerd 和 CRI 都可用，再导入离线镜像。仅对 ctr/crictl 启动时的 ETXTBSY 有界重试。若仍冲突，仅在 Sealos 成功且成员身份一致后自动重做镜像阶段和收尾。其他错误仍保留扩容记录，禁止直接重复 add。
+- 持续检查 API 时对短暂的 readyz 抖动限时等待。lvscare 静态 Pod 可能沿用旧日志序号，诊断时请比较运行起始时间和计数变化，保留历史日志。
+
 ### 验收和故障恢复
 
 ```bash
@@ -168,7 +205,16 @@ python3 scripts/cluster.py verify --master-ip 192.168.7.10
 python3 scripts/cluster.py verify --master-ip 192.168.7.10 --smoke --k9s-ui
 ```
 
-`verify` 报告首台 Master 上的 K9s 安装状态，旧集群未安装 K9s 时仍能继续验收。可选的 `--k9s-ui` 会在隔离的只读伪终端核对节点和系统 Pod 名称，适用于能在单屏显示全部目标的小集群。它检查 API、主机身份、全部节点 Ready、kubelet 服务端证书、控制面静态 Pod、etcd 成员和端点、Helm 版本、关键工作负载、CSI 注册、首台 Master 的插件镜像和每台节点的实时指标。`--smoke` 使用已有镜像和 `imagePullPolicy: Never`，要求返回 HTTP 200 及本轮随机标记。测试会创建并清理独立的 `sealos-test-*` 命名空间。若被强制中断，核对输出中的命名空间再清理。测试不涉及持久卷读写或真实业务流量。
+`verify` 报告首台 Master 上的 K9s 安装状态，旧集群未安装 K9s 时仍能继续验收。可选的 `--k9s-ui` 会在隔离的只读伪终端核对节点和系统 Pod 名称，适用于能在单屏显示全部目标的小集群。它检查 API、主机身份、全部节点 Ready、kubelet 服务端证书、控制面静态 Pod、etcd 成员和端点、Helm 版本、关键工作负载、CSI 注册、首台 Master 的插件镜像和每台节点的实时指标。`--smoke` 使用已有镜像和 `imagePullPolicy: Never`，要求返回 HTTP 200 及本轮随机标记。测试会创建并清理独立的 `sealos-test-*` 命名空间。若被强制中断，核对输出中的命名空间再清理。默认网络测试不涉及持久卷读写或真实业务流量。
+
+若已有供测试使用的 NFSv4.1 可写共享，且所有节点都能挂载，执行以下可选验收。服务端需要允许匿名非 root 用户写入动态创建的目录。
+
+```bash
+python3 scripts/cluster.py verify --master-ip 192.168.7.10 \
+  --nfs-server 192.168.7.30 --nfs-share /test
+```
+
+测试使用独立的随机命名空间和 StorageClass 创建 32 MiB RWX PVC。Master 写入后删除原 Pod，逐台 Worker 重挂读取同一标记。没有 Worker 时在 Master 重挂。完成后核对 PV 回收并清理测试资源。中断时按输出的 sealos-csi-* 名称核对回收情况。使用系统服务运行测试时脚本显式指定管理员 kubeconfig。
 
 | 场景 | 处理方式 |
 | --- | --- |
