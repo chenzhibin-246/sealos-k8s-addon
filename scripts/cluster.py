@@ -375,8 +375,13 @@ def install(ip, resume=False, check=False):
         require(not PENDING.exists() and marker.is_file() and
                 json.loads(marker.read_text()) == identity(ip), "未找到匹配的首节点安装任务")
     if not (STATE / "cluster.uid").exists():
-        run("bash", CHECK, "install-k8s", "--bundle-dir", BUNDLE, "--master-ip", ip,
-            "--ssh-key", KEY, "--ssh-user", "root", "--ssh-port", "22", "--ssh-auth", "key")
+        try:
+            run("bash", CHECK, "install-k8s", "--bundle-dir", BUNDLE, "--master-ip", ip,
+                "--ssh-key", KEY, "--ssh-user", "root", "--ssh-port", "22", "--ssh-auth", "key",
+                sealos_log=True)
+        finally:
+            if CLUSTER.is_file() and not CLUSTER.is_symlink():
+                CLUSTER.chmod(0o600)
     wait_for("首节点注册", lambda: match(identity(ip), inventory().get(ip)), 120)
     _, nodes = guard(ip)
     require(len(nodes) == 1, "只允许在首节点续装插件")
@@ -515,7 +520,7 @@ def add(ip, addresses, role, plan):
     try:
         with futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
             tasks = [pool.submit(remote, node, ip, "images") for node in targets]
-            run(*cmd)
+            run(*cmd, sealos_log=True)
             for task in tasks:
                 task.result()
     finally:

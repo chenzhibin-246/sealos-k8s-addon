@@ -1,5 +1,6 @@
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -119,6 +120,17 @@ class Safety(unittest.TestCase):
     def test_runner_output_modes(self):
         self.assertEqual(h.read(sys.executable, "-c", "print(12)"), "12")
         h.run(sys.executable, "-c", "print(12)", stdout=subprocess.DEVNULL)
+
+    def test_sealos_log_filter_and_exit_code(self):
+        with io.StringIO() as log, redirect_stdout(log):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                h.run(sys.executable, "-c",
+                      "import sys\nprint('started')\nprint('kubeadm join 192.168.7.10')\n"
+                      "print('--token abcdef.1234567890abcdef',file=sys.stderr)\n"
+                      "print('--certificate-key ' + 'a' * 64)\nprint('failed')\nsys.exit(23)",
+                      sealos_log=True)
+            self.assertEqual(failure.exception.returncode, 23)
+            self.assertEqual(log.getvalue(), "started\nfailed\n")
 
     def test_smoke_cleans_up_on_failure(self):
         with patch.object(c, "kube", side_effect=["ok", RuntimeError("failed")]), \

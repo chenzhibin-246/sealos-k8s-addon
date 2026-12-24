@@ -33,7 +33,22 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
-def run(*cmd, capture=False, **kwargs):
+_SENSITIVE = re.compile(
+    r"token|password|passwd|certificate[-_ ]?key|kubeadm\s+join|sha256:[a-f0-9]{64}"
+    r"|\b[a-z0-9]{6}\.[a-z0-9]{16}\b|\b[a-f0-9]{64}\b", re.I)
+
+
+def run(*cmd, capture=False, sealos_log=False, **kwargs):
+    if sealos_log:
+        # kubeadm can print its join command and credentials on either stream.
+        with sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.STDOUT, text=True,
+                      errors="replace", **kwargs) as proc:
+            for line in proc.stdout:
+                if not _SENSITIVE.search(line):
+                    print(line, end="", flush=True)
+            if proc.wait():
+                raise sp.CalledProcessError(proc.returncode, cmd)
+        return
     if capture:
         kwargs["stdout"] = sp.PIPE
     result = sp.run(cmd, text=True, check=True, **kwargs)
