@@ -24,20 +24,44 @@ sha256sum -c sealos-kit-amd64.tar.sha256 &&
 
 ### 安装会做什么
 
-1. 核对原始 20 项制品、系统依赖、架构和本机 IP，拒绝已有集群、旧运行时或残留网络状态。先执行原始主机检查，再检查离线包，DEB 系统模拟依赖解析。
+1. 核对原始 20 项制品、K9s 归档、系统依赖、架构和本机 IP，拒绝已有集群、旧运行时或残留网络状态。先执行原始主机检查，再检查离线包，DEB 系统模拟依赖解析。
 2. 从本地安装 conntrack、socat、nfs-common 及依赖。写入 `/etc/sysctl.d/99-sealos-k8s-preflight.conf` 启用 IPv4 转发，复检 NFS 客户端和主机端口。
 3. 生成或复用专用 Ed25519 密钥 `/root/.ssh/id_sealos-install`。向本机 authorized_keys 追加带源地址限制的公钥，从本机主机公钥建立信任，严格验证 SSH 自连接。无需把个人云主机登录私钥放入包内。
-4. 调用 v1.0.0 的 `install-k8s`，加载本地 ClusterImage 并创建 default 集群。核对 kube-system UID、Clusterfile、主机名和 machine-id。持久安装 Helm，保护 Clusterfile 权限。
+4. 调用 v1.0.0 的 `install-k8s`，加载本地 ClusterImage 并创建 default 集群。核对 kube-system UID、Clusterfile、主机名和 machine-id。持久安装 Helm 和 K9s，保护 Clusterfile 权限。
 5. 在 kubelet-config 和本机 kubelet 配置启用 `serverTLSBootstrap`。检查请求签名、签名者、申请人、组、用途、主题和 SAN，只审批本次目标节点的匹配申请。使用集群 CA 和节点 IP 验证 10250 证书。多份待批或额外 SAN 会阻止自动审批。后续轮换仍需运维审批。
 6. 复用 `install-addons` 校验 Chart 和镜像、导入 containerd、安装四个插件。首节点允许调度。自动执行组件和网络验收。
 
 | 组件 | 离线版本和设置 |
 | --- | --- |
 | Sealos / Kubernetes / Helm | 5.1.1 / v1.33.6 / v3.21.0 |
+| [K9s](https://github.com/derailed/k9s/releases/tag/v0.60.0) | v0.60.0，首台 Master 的终端管理工具，安装到 `/usr/local/bin/k9s` |
 | Cilium | 1.19.4，Kubernetes IPAM，VXLAN，保留 kube-proxy |
 | ingress-nginx | Chart 4.15.1，hostNetwork 80/443，NodePort 30080/30443 |
 | metrics-server | Chart 3.13.1，保留 kubelet TLS 验证 |
 | CSI Driver NFS | Chart 4.13.6，只安装驱动及客户端。自行提供 NFS Server、共享目录及 StorageClass |
+
+## 在已有集群上单独安装或升级 K9s
+
+新建集群时 `install` 和 `resume` 会自动安装 K9s。它只在首台 Master 上运行，不创建 Kubernetes 工作负载、Service 或 RBAC，也不会随扩容分发至新节点。
+
+已有本项目部署的集群可以使用新版增量包。将增量包及其校验文件放在首台 Master 的同一目录，执行以下命令。将示例地址改成首台 Master 的私网 IP。这个独立入口会核对本机、Sealos 清单和集群 UID，无需原始镜像目录。它不会重启服务或重装 Kubernetes 和 Helm 插件。
+
+```bash
+sha256sum -c sealos-overlay-amd64.tar.sha256 &&
+  workdir=$(mktemp -d /opt/sealos-tools.XXXXXXXX) &&
+  tar -xf sealos-overlay-amd64.tar -C "$workdir" &&
+  cd "$workdir/sealos-kit" &&
+  python3 scripts/cluster.py install-k9s --master-ip 192.168.7.10
+```
+
+已安装同一版本且摘要一致时会复用文件。不同版本默认停止，确认需要替换后在上述目录执行 `python3 scripts/cluster.py install-k9s --master-ip 192.168.7.10 --replace`。脚本会先核验新程序的 SHA-256 和版本，保留旧程序为 `/usr/local/bin/k9s.bak-<摘要前16位>`，再原子替换。符号链接或其他安装路径需要先核实来源。不会改写用户的 K9s 配置。
+
+```bash
+k9s version --short
+k9s --kubeconfig /etc/kubernetes/admin.conf --readonly -c nodes
+```
+
+使用 `:pods` 查看 Pod，`:nodes` 查看节点，`:q` 退出。`--readonly` 用于限制本次界面的写操作。示例使用管理员凭据，给其他用户使用时请提供符合其权限的 kubeconfig。
 
 ## 扩容现有集群
 
@@ -79,7 +103,7 @@ python3 scripts/cluster.py verify --master-ip 192.168.7.10
 python3 scripts/cluster.py verify --master-ip 192.168.7.10 --smoke
 ```
 
-`verify` 检查 API、主机身份、全部节点 Ready、kubelet 服务端证书、控制面静态 Pod、etcd 成员和端点、Helm 版本、关键工作负载、CSI 注册、首台 Master 的插件镜像和每台节点的实时指标。`--smoke` 使用已有镜像和 `imagePullPolicy: Never`，要求返回 HTTP 200 及本轮随机标记。测试会创建并清理独立的 `sealos-test-*` 命名空间。若被强制中断，核对输出中的命名空间再清理。测试不涉及持久卷读写或真实业务流量。
+`verify` 报告首台 Master 上的 K9s 安装状态，旧集群未安装 K9s 时仍能继续验收。它检查 API、主机身份、全部节点 Ready、kubelet 服务端证书、控制面静态 Pod、etcd 成员和端点、Helm 版本、关键工作负载、CSI 注册、首台 Master 的插件镜像和每台节点的实时指标。`--smoke` 使用已有镜像和 `imagePullPolicy: Never`，要求返回 HTTP 200 及本轮随机标记。测试会创建并清理独立的 `sealos-test-*` 命名空间。若被强制中断，核对输出中的命名空间再清理。测试不涉及持久卷读写或真实业务流量。
 
 | 场景 | 处理方式 |
 | --- | --- |
@@ -93,20 +117,21 @@ python3 scripts/cluster.py verify --master-ip 192.168.7.10 --smoke
 在备料机从仓库根目录执行，使用 Python 3.9+。Git 源码不包含大镜像。需要已有的 [v1.0.0 原始制品](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.0.0) 或其解包目录。如果发布页只有版本说明，请使用保存的原始 tar.gz 或从首节点复用 `/opt/sealos-k8s-offline`。打包器验证固定的原始归档或内层清单和全部文件，仅复制清单内路径。
 
 ```bash
-# 使用本地原包，联网下载并校验 Ubuntu 22.04 的 6 个系统依赖
+# 使用本地原包，联网下载并校验 K9s 和 Ubuntu 22.04 的 6 个系统依赖
 python3 scripts/build-kit.py --release ./sealos-k8s-offline-amd64.tar.gz --download
 
-# 备选方式，已有原始解包目录与六个 DEB 缓存，全程不联网
+# 备选方式，已有原始解包目录、K9s 官方归档与六个 DEB 缓存，全程不联网
 python3 scripts/build-kit.py --base-dir /opt/sealos-k8s-offline \
+  --k9s-archive /mnt/offline/k9s_Linux_amd64.tar.gz \
   --debs /var/cache/apt/archives -o sealos-rebuilt.tar
 
 # 已经保有 v1.0.0 原目录的主机可以只接收增量包
 python3 scripts/build-kit.py --overlay --download
 ```
 
-`--download` 仅用于备料机下载固定摘要的 Ubuntu 依赖，支持 `--mirror https://镜像站/ubuntu`。目标机不需要运行打包器。`--debs` 根据摘要匹配已有的六个包，不会将缓存里的其他包带入交付物。需要额外传递依赖时，使用 `--host-packages DIR` 指定自行准备和验证过的完整系统依赖集，替换默认依赖。DIR 包含三行的 `HOST-OS.txt`（ID、VERSION_ID、uname -m）、`packages/*.deb` 或 `packages/*.rpm` 及覆盖这些文件的相对路径 `SHA256SUMS`。其他发行版要独立验证内核、包管理器和依赖，不能直接混用 Ubuntu 软件包。
+`--download` 仅用于备料机，下载固定摘要的 [K9s v0.60.0 Linux amd64 归档](https://github.com/derailed/k9s/releases/download/v0.60.0/k9s_Linux_amd64.tar.gz) 和 Ubuntu 依赖。使用 `--k9s-archive` 可直接提供本地 K9s 原包。归档保存在 `tools/k9s_Linux_amd64.tar.gz`，由 `scripts/k9s_tool.py` 固定归档和程序的 SHA-256。Ubuntu 下载源支持 `--mirror https://镜像站/ubuntu`。目标机不需要运行打包器。`--debs` 根据摘要匹配已有的六个包，不会将缓存里的其他包带入交付物。需要额外传递依赖时，使用 `--host-packages DIR` 指定自行准备和验证过的完整系统依赖集，替换默认依赖。DIR 包含三行的 `HOST-OS.txt`（ID、VERSION_ID、uname -m）、`packages/*.deb` 或 `packages/*.rpm` 及覆盖这些文件的相对路径 `SHA256SUMS`。其他发行版要独立验证内核、包管理器和依赖，不能直接混用 Ubuntu 软件包。
 
-完整包默认输出 `sealos-kit-amd64.tar` 及 `.sha256`。增量包仅含运行脚本、README 和系统依赖，在已有原包的主机上这样接入。确保 `/opt/sealos-kit` 尚不存在。
+完整包默认输出 `sealos-kit-amd64.tar` 及 `.sha256`。增量包包含运行脚本、README、K9s 官方归档和系统依赖，在已有原包的主机上这样接入。确保 `/opt/sealos-kit` 尚不存在。
 
 ```bash
 test ! -e /opt/sealos-kit &&

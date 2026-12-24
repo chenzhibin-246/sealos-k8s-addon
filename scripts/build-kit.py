@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import urllib.request
 
+import k9s_tool
 from offline import digest, require, verify_files
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +38,15 @@ def fetch(url, target, expected, download):
         with urllib.request.urlopen(url, timeout=120) as src, target.open("xb") as dst:
             shutil.copyfileobj(src, dst)
     require(digest(target) == expected, f"校验失败 {target}")
+
+
+def prepare_k9s(dest, archive, download):
+    dest.mkdir(parents=True)
+    target = dest / k9s_tool.FILENAME
+    if archive is not None:
+        k9s_tool.check_archive(archive)
+        shutil.copyfile(archive, target)
+    fetch(k9s_tool.URL, target, k9s_tool.ARCHIVE_SHA, download)
 
 
 def prepare_packages(dest, args):
@@ -76,9 +86,10 @@ def build(args):
         kit = Path(tmp) / "sealos-kit"
         scripts = kit / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("cluster.py", "offline.py"):
+        for name in ("cluster.py", "offline.py", "k9s_tool.py"):
             shutil.copyfile(ROOT / "scripts" / name, scripts / name)
         shutil.copyfile(ROOT / "README.md", kit / "README.md")
+        prepare_k9s(kit / "tools", args.k9s_archive, args.download)
         prepare_packages(kit / "host-packages", args)
         verify_files(kit / "host-packages", host=True)
         base = kit / "sealos-k8s-offline"
@@ -117,7 +128,8 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--release", type=Path, help="本地 v1.0.0 tar.gz")
     source.add_argument("--base-dir", type=Path, help="已解包的 v1.0.0 根目录")
-    source.add_argument("--overlay", action="store_true", help="仅打包脚本、文档和系统依赖，需配合原包")
+    source.add_argument("--overlay", action="store_true", help="打包脚本、文档、K9s 和系统依赖，集群扩容需配合原包")
+    parser.add_argument("--k9s-archive", type=Path, help="本地 K9s Linux amd64 官方 tar.gz")
     parser.add_argument("--debs", type=Path, default=Path("debs"), help="六个 Jammy 包的缓存目录")
     parser.add_argument("--host-packages", type=Path, help="替换默认系统依赖，包含完整校验清单")
     parser.add_argument("--mirror", default="https://archive.ubuntu.com/ubuntu")

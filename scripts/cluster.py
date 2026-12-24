@@ -19,6 +19,7 @@ import sys
 import tarfile
 import tempfile
 
+import k9s_tool
 import offline as host
 from offline import (KIT, BASE, BUNDLE, CHECK, KEY, STATE, identity, ipv4,
                      read, require, run, wait_for)
@@ -351,6 +352,12 @@ def verify(ip, tests=()):
     etcd(ip, nodes)
     wait_for("系统组件、DaemonSet 和 Metrics API", lambda: components(nodes), 300)
     host.check_images()
+    if k9s_tool.TARGET.is_file() and not k9s_tool.TARGET.is_symlink() and \
+            host.digest(k9s_tool.TARGET) == k9s_tool.BINARY_SHA:
+        k9s_tool.verify_binary(k9s_tool.TARGET)
+        print("K9s 已核验", k9s_tool.VERSION)
+    else:
+        print("本机尚未安装本包的 K9s，可使用 install-k9s 单独安装")
     for client in tests:
         smoke(ip, nodes, client)
     print("验收通过", len(nodes), "个节点", flush=True)
@@ -361,6 +368,7 @@ def install(ip, resume=False, check=False):
     if not resume:
         host.clean_host()
     host.files_to_send()
+    k9s_tool.preflight()
     if not resume:
         host.preflight(ip)
         if check:
@@ -387,6 +395,7 @@ def install(ip, resume=False, check=False):
     require(len(nodes) == 1, "只允许在首节点续装插件")
     CLUSTER.chmod(0o600)
     install_helm()
+    k9s_tool.install()
     ensure_bootstrap()
     serving(nodes[ip])
     run("bash", CHECK, "install-addons", "--bundle-dir", BUNDLE, "--kubeconfig", CONFIG)
@@ -532,12 +541,15 @@ def add(ip, addresses, role, plan):
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("check", "install", "resume", "verify", "add-master", "add-worker", "finish-add"):
+    for name in ("check", "install", "resume", "verify", "install-k9s",
+                 "add-master", "add-worker", "finish-add"):
         sub = actions.add_parser(name)
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
         if name.startswith("add-"):
             sub.add_argument("--ips", nargs="+", type=ipv4, required=True)
             sub.add_argument("--plan", action="store_true", help="暂存、核验后清理，不安装或加节点")
+        if name == "install-k9s":
+            sub.add_argument("--replace", action="store_true", help="备份并替换 /usr/local/bin/k9s")
         if name == "verify":
             sub.add_argument("--smoke", action="store_true", help="创建临时资源逐节点验证数据路径")
     args = parser.parse_args()
@@ -551,7 +563,10 @@ def cli():
         return
     with open("/run/sealos-k8s-addon.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.action == "finish-add":
+        if args.action == "install-k9s":
+            guard(ip)
+            k9s_tool.install(replace=args.replace)
+        elif args.action == "finish-add":
             finish_add(ip, json.loads(PENDING.read_text()), retry=True)
         elif args.action.startswith("add-"):
             add(ip, args.ips, args.action[4:], args.plan)

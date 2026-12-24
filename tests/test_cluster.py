@@ -216,6 +216,9 @@ class Workflow(unittest.TestCase):
             for name in funcs:
                 ctx.enter_context(patch.object(module, name, side_effect=lambda *a, n=name:
                                                self.events.append(n)))
+        for action in ("preflight", "install"):
+            ctx.enter_context(patch.object(c.k9s_tool, action, side_effect=lambda a=action:
+                                           self.events.append("k9s-" + a)))
         for name, result in {"identity": NODE, "inventory": {IP: NODE},
                              "guard": ("uid1", {IP: NODE}),
                              "read": "SealosVersion:\n  gitVersion: 5.1.1",
@@ -230,14 +233,14 @@ class Workflow(unittest.TestCase):
 
     def test_install_order(self):
         c.install(IP)
-        self.assertEqual(self.events, ["clean_host", "files_to_send", "preflight", "prepare",
-                         "self_ssh", "install-k8s", "install_helm", "ensure_bootstrap",
+        self.assertEqual(self.events, ["clean_host", "files_to_send", "k9s-preflight", "preflight", "prepare",
+                         "self_ssh", "install-k8s", "install_helm", "k9s-install", "ensure_bootstrap",
                          "serving", "install-addons", "verify"])
         self.assertFalse((self.tmp / "bootstrap.pending.json").exists())
 
     def test_check_no_writes(self):
         c.install(IP, check=True)
-        self.assertEqual(self.events, ["clean_host", "files_to_send", "preflight"])
+        self.assertEqual(self.events, ["clean_host", "files_to_send", "k9s-preflight", "preflight"])
 
     def test_resume_existing_control_plane(self):
         (self.tmp / "bootstrap.pending.json").write_text(json.dumps(NODE))
@@ -279,6 +282,7 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(cmd[4:6], (option, ",".join(ips)))
                 self.assertNotIn("install-k8s", self.events)
                 self.assertNotIn("install-addons", self.events)
+                self.assertNotIn("k9s-install", self.events)
                 self.assertEqual(json.loads(c.PENDING.read_text())["role"], role)
                 c.PENDING.unlink()
             self.assertEqual(finish.call_count, 2)
