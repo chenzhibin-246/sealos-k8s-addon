@@ -121,14 +121,41 @@ def routes():
             run("ip", "route", "del", "local", "default", "dev", "lo", "table", "2004")
 
 
-def cleanup(folder, namespaces):
+def old_nft_only(output):
+    errors = [s for s in output.splitlines() if s.startswith(("E", "F"))]
+    return (any("nft version must be v1.0.1 or later (got nftables v0.9.8" in s for s in errors)
+            and all(("Error cleaning up nftables rules" in s and
+                     "nft version must be v1.0.1 or later (got nftables v0.9.8" in s)
+                    or ('encountered an error while tearing down rules' in s and
+                        ('"Error running ProxyServer"' in s or '"command failed"' in s))
+                    for s in errors))
+
+
+def cleanup_proxy(env):
+    proc = sp.run(["kube-proxy", "--cleanup"], env=env, text=True,
+                  stdout=sp.PIPE, stderr=sp.STDOUT)
+    if not proc.returncode:
+        return
+    # EL9.0 ships nft 0.9.8. kube-proxy probes the unused native nftables
+    # backend even in IPVS mode. Only tolerate that error after IPVS is empty.
+    require(proc.returncode == 1 and old_nft_only(proc.stdout)
+            and not Path("/proc/net/ip_vs").read_text().splitlines()[3:]
+            and not re.search(r"(?i)kube|cilium", read("nft", "list", "tables")),
+            "kube-proxy 清理失败 " + proc.stdout[-1200:])
+    print("已确认 nft 0.9.8 无原生 kube-proxy 表且 IPVS 已清空，继续检查兼容链")
+
+
+def cleanup(folder, namespaces, worker=False):
     env = tools_env(folder)
     require(set(line.split()[0] for line in read("ip", "netns", "list").splitlines())
             <= set(namespaces), "重置期间出现其他网络命名空间")
     for name in namespaces:
         if Path("/run/netns", name).exists():
             require(not read("ip", "netns", "pids", name), f"命名空间仍在使用 {name}")
-    run("kube-proxy", "--cleanup", env=env)
+    if worker:
+        cleanup_proxy(env)
+    else:
+        run("kube-proxy", "--cleanup", env=env)
     # The pidfile contains the container PID (often 1), never signal that host PID.
     Path("/run/cilium/cilium.pid").unlink(missing_ok=True)
     run("cilium-dbg", "post-uninstall-cleanup", "--all-state", "--force", env=env)

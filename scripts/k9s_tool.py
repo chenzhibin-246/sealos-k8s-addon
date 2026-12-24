@@ -76,3 +76,56 @@ def install(replace=False):
             print("已保留原 K9s", backup)
         os.replace(binary, TARGET)
     print("K9s 已安装并通过校验", VERSION, TARGET)
+
+
+def verify_view(view, names, config):
+    """Read-only UI smoke test in an isolated PTY. Keep terminal data off logs."""
+    import fcntl
+    import pty
+    import select
+    import struct
+    import signal
+    import termios
+    import time
+
+    require(view in ("nodes", "pods") and names, "K9s 缺少核对目标")
+    verify_binary(TARGET)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"HOME": tmp, "PATH": os.environ["PATH"], "KUBECONFIG": config,
+               "TERM": "xterm-256color", "LANG": "C.UTF-8", "XDG_CONFIG_HOME": tmp,
+               "XDG_CACHE_HOME": tmp, "XDG_STATE_HOME": tmp, "XDG_DATA_HOME": tmp}
+        pid, fd = pty.fork()
+        if not pid:
+            try:
+                size = struct.pack("HHHH", min(1000, len(names) + 35), 320, 0, 0)
+                fcntl.ioctl(1, termios.TIOCSWINSZ, size)
+                os.execve(TARGET, [str(TARGET), "--readonly", "-A", "-c", view], env)
+            finally:
+                os._exit(1)
+        try:
+            deadline = time.monotonic() + 30
+            data = b""
+            while time.monotonic() < deadline:
+                if not select.select([fd], [], [], 0.5)[0]:
+                    continue
+                try:
+                    chunk = os.read(fd, 131072)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                data = (data + chunk)[-4194304:]
+                text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
+                if all(name.encode() in text for name in names):
+                    print("K9s 只读终端已核对", view, len(names))
+                    return
+            raise RuntimeError(f"K9s {view} 未显示所有目标，请核对视图或过滤条件")
+        finally:
+            os.close(fd)
+            for _ in range(20):
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    break
+                time.sleep(0.1)
+            else:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)

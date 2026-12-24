@@ -1,6 +1,6 @@
 # sealos-k8s-addon
 
-在一台空白 Linux 主机上离线建立可扩容的 Kubernetes 集群。首台主机同时运行控制面和工作负载。初始化明确传入 `sealos run … --masters <私网 IP>`，不使用 `--single`。后续从首台 Master 执行 `sealos add`。
+在一台空白 Linux 主机上离线建立可扩容的 Kubernetes 集群。首台主机同时运行控制面和工作负载。初始化明确传入 `sealos run … --masters <私网 IP>`，不使用 `--single`。后续在首台 Master 通过 `add-worker`、`add-master` 离线扩容，用 `remove-worker` 移除空闲工作节点。
 
 ## 已有完整离线包
 
@@ -17,7 +17,7 @@ sha256sum -c sealos-kit-amd64.tar.sha256 &&
 
 ### 适用范围
 
-- 默认系统依赖对应 Ubuntu Server 22.04、x86_64 云主机。使用 systemd、Python 3.9+ 标准库、Bash、OpenSSH 服务端和客户端、OpenSSL、curl、tar、iproute2、iptables、kmod、procps 和系统包管理器。要求 root 私钥登录 TCP 22，首台主机允许经私网 IP 连接自身。脚本不修改 sshd 策略。
+- 混合包面向 Ubuntu Server 22.04 和 Rocky Linux 9.0 x86_64。已实测 Ubuntu 首台 Master 和 Rocky 9.0 Worker。单机 reset/reinstall 的适用范围不变。使用 systemd、Python 3.9+ 标准库、Bash、OpenSSH 服务端和客户端、OpenSSL、curl、tar、iproute2、iptables、kmod、procps 和系统包管理器。要求 root 私钥登录 TCP 22，首台主机允许经私网 IP 连接自身。脚本不修改 sshd 策略。
 - 所有节点均使用同一套主机检查，至少 2 核、2 GiB，实际运行全部组件应留出更多内存。关闭 swap，校准时间，检查 Cilium 内核能力，留足镜像、容器和日志空间。初装入口不会清除历史集群或修改云安全组。主动销毁集群请使用下文的 reset 或 reinstall。
 - 使用彼此可达且与 Pod 段 `100.64.0.0/10`、Service 段 `10.96.0.0/22` 无冲突的 RFC 1918 IPv4。核对云 DNS 路由，特别是解析器位于 Pod 段内的环境。多网卡主机先确认默认路由、Kubernetes InternalIP 和准备使用的地址一致。
 - 目标节点安装不需要访问公网。依赖包必须匹配目标系统镜像。最小化镜像可能缺少标准工具或其他传递依赖，先用 `check` 确认。保留主机已有的基础工具，不自动替换系统版本。
@@ -103,6 +103,19 @@ k9s --kubeconfig /etc/kubernetes/admin.conf --readonly -c nodes
 - 将首台 Master 的 `/root/.ssh/id_sealos-install.pub` **公钥**经可信渠道配置到新节点 root 的 authorized_keys，建议限制源地址为首台 Master。保留原有登录方式。用云控制台核验新主机 Ed25519 公钥，将核验过的 `IP ssh-ed25519 公钥内容` 添加到首台 Master 的 `/root/.ssh/known_hosts`。不要把私钥或 admin.conf 手工分发给新节点。
 - 增加 Master 前确认 etcd 健康并按现有流程备份。单控制面存在单点故障，通常从 1 台扩到 3 台。增加 Worker 只增加工作负载容量。生产高可用还需验证 API 入口、镜像仓库和节点故障切换。
 
+### 混合系统和首次 SSH 授权
+
+使用含两套依赖的完整包。脚本逐台核对目标机 `ID`、`VERSION_ID` 和架构，再传输对应目录及固定摘要的镜像。Ubuntu 22.04 使用 DEB，Rocky 9.0 使用 RPM。版本或架构无对应包时停止。已建立 SSH 信任的节点直接执行下一节命令。
+
+如果新主机还没有部署公钥，可在首次加入时提供 Master 本机已有的初始登录密钥路径和经云控制台独立核对的主机指纹。下例中指纹须替换为在新机控制台执行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 得到的完整 SHA256 指纹。初始密钥必须属于 root 且其他用户无访问权限。这两个参数只用于单台新机，不能与 `--plan` 同用。
+
+```bash
+python3 scripts/cluster.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20 \
+  --bootstrap-key /root/.ssh/cloud-login --host-fingerprint 'SHA256:替换为核实过的指纹'
+```
+
+核验通过后记录主机身份，仅在现有授权文件中追加限首台 Master 来源的部署公钥。保留原有 SSH 登录方式。首次授权完成后，即使后续预检失败，信任和公钥也保留供重试使用。新 Worker 加入后脚本会核对 Sealos 自动写入的 `/root/.kube/config`，仅清除与本集群管理员文件摘要完全相同的副本。未知配置会阻止操作。失败中断时也应检查目标机是否留下该文件。
+
 ### 执行命令
 
 在首台 Master 的 `/opt/sealos-kit` 下运行。`--ips` 后接一个或多个以空格分隔的地址。`--plan` 会向每个新节点临时传输约 1.1 GiB 离线制品，执行主机检测和依赖模拟，随后清理暂存目录，不安装软件或执行加节点命令。
@@ -121,7 +134,29 @@ python3 scripts/cluster.py add-worker --master-ip "$FIRST" --ips 192.168.7.20
 python3 scripts/cluster.py add-master --master-ip "$FIRST" --ips 192.168.7.11 192.168.7.12
 ```
 
-脚本检查集群 UID、Sealos 版本和本地镜像、现有节点角色、etcd 健康、全部目标地址及机器身份。所有目标通过预检后才准备主机。Worker 使用 `--nodes`，Master 使用 `--masters`。加入时监测远端 containerd，导入插件镜像并核对 12 个引用，避免依赖公网拉取。加入后检查角色、kubelet TLS、DaemonSet、Metrics 及 etcd 投票成员，在新节点启动临时客户端，访问首台 Master 上的测试 Pod 和 Service。扩容不调用初装或单节点插件安装流程。
+脚本检查集群 UID、Sealos 版本和本地镜像、现有节点角色、etcd 健康、全部目标地址及机器身份。所有目标通过预检后才准备主机。Worker 使用 `--nodes`，Master 使用 `--masters`。加入时监测远端 containerd，导入插件镜像并核对 12 个引用，避免依赖公网拉取。加入后检查角色、kubelet TLS、DaemonSet、Metrics 及 etcd 投票成员，在首台 Master 与新节点之间双向调度临时工作负载，验证 Pod、Service DNS、Ingress 和 NodePort 的 HTTP 及 HTTPS 路径。扩容不调用初装或单节点插件安装流程。
+
+新节点按本机可用的非回环解析器选择 `/run/systemd/resolve/resolv.conf` 或 `/etc/resolv.conf`。需要变更时先备份到 `/var/lib/kubelet/config.before-sealos-<摘要>.yaml`，只重启新节点 kubelet。不会把 Rocky 的路径写回集群 ConfigMap。升级 kubeadm 后请复核本地路径。Worker 自动设置 `node-role.kubernetes.io/worker` 标签。
+
+### 移除一个空闲 Worker
+
+仅支持本项目的专用节点、运行中的 Sealos 5.1.1 和配套 Cilium、kube-proxy IPVS、lvscare。操作会卸载该节点的 Kubernetes 和 containerd，清理节点运行时数据、CNI、BPF 和集群网络。保留 SSH 授权、系统依赖和基础转发配置，便于用原来的 `add-worker` 命令再次加入。不会删除云主机或清除 Master。先迁出业务并确认数据安全。
+
+```bash
+python3 scripts/cluster.py remove-worker --master-ip 192.168.7.10 --ip 192.168.7.20 --plan
+
+# 将示例 UID 替换为预演显示、已核对的目标 Node UID
+python3 scripts/cluster.py remove-worker --master-ip 192.168.7.10 --ip 192.168.7.20 \
+  --expect-node-uid 11111111-1111-1111-1111-111111111111
+
+# 需要重新加入时执行
+python3 scripts/cluster.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
+```
+
+- 预演只暂存校验工具并检查身份和范围，不封锁节点。确认参数用 **Node UID**，节点重加后会变化。旧命令不能重放。
+- 脚本检查 Kubernetes 和 Sealos 清单、CA、机器身份、etcd、挂载和网络范围。目标只能有配套的四个 DaemonSet 和 lvscare 静态 Pod。遇到业务 Pod、目标卷挂载、集群本地 PV、NFS 挂载、其他运行时或无法确认的网络状态会停止。脚本不强制驱逐或删除用户数据卷。
+- 先 cordon、drain 并再次核对，随后仅调用 `sealos delete --nodes`。确认两侧清单已一致移除目标后才清理残留并验收剩余节点。Rocky 旧版 nft 的兼容处理仅限 IPVS 已清空、没有原生 kube-proxy 表且报错符合已知版本问题的情况，收尾仍检查规则、接口和 BPF。
+- 若保留 `/var/lib/sealos-k8s-setup/remove.pending.json`，先检查节点、Clusterfile 和日志。两侧都已移除时用原命令继续收尾，不重复调用删除。若删除尚未开始、成员与工作负载均未变，在原命令末尾增加 `--cancel` 核验并恢复调度。若只完成部分步骤，保留现场，切勿手工删除任务记录或使用全局 reset。
 
 ### 验收和故障恢复
 
@@ -129,11 +164,11 @@ python3 scripts/cluster.py add-master --master-ip "$FIRST" --ips 192.168.7.11 19
 # 只读检查
 python3 scripts/cluster.py verify --master-ip 192.168.7.10
 
-# 额外按节点验证 Pod、Service DNS、Ingress 80 和 NodePort 30080
-python3 scripts/cluster.py verify --master-ip 192.168.7.10 --smoke
+# 额外按节点验证 Pod、Service DNS、Ingress 80/443 和 NodePort 30080/30443
+python3 scripts/cluster.py verify --master-ip 192.168.7.10 --smoke --k9s-ui
 ```
 
-`verify` 报告首台 Master 上的 K9s 安装状态，旧集群未安装 K9s 时仍能继续验收。它检查 API、主机身份、全部节点 Ready、kubelet 服务端证书、控制面静态 Pod、etcd 成员和端点、Helm 版本、关键工作负载、CSI 注册、首台 Master 的插件镜像和每台节点的实时指标。`--smoke` 使用已有镜像和 `imagePullPolicy: Never`，要求返回 HTTP 200 及本轮随机标记。测试会创建并清理独立的 `sealos-test-*` 命名空间。若被强制中断，核对输出中的命名空间再清理。测试不涉及持久卷读写或真实业务流量。
+`verify` 报告首台 Master 上的 K9s 安装状态，旧集群未安装 K9s 时仍能继续验收。可选的 `--k9s-ui` 会在隔离的只读伪终端核对节点和系统 Pod 名称，适用于能在单屏显示全部目标的小集群。它检查 API、主机身份、全部节点 Ready、kubelet 服务端证书、控制面静态 Pod、etcd 成员和端点、Helm 版本、关键工作负载、CSI 注册、首台 Master 的插件镜像和每台节点的实时指标。`--smoke` 使用已有镜像和 `imagePullPolicy: Never`，要求返回 HTTP 200 及本轮随机标记。测试会创建并清理独立的 `sealos-test-*` 命名空间。若被强制中断，核对输出中的命名空间再清理。测试不涉及持久卷读写或真实业务流量。
 
 | 场景 | 处理方式 |
 | --- | --- |
@@ -147,19 +182,23 @@ python3 scripts/cluster.py verify --master-ip 192.168.7.10 --smoke
 在备料机从仓库根目录执行，使用 Python 3.9+。Git 源码不包含大镜像。需要已有的 [v1.0.0 原始制品](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.0.0) 或其解包目录。如果发布页只有版本说明，请使用保存的原始 tar.gz 或从首节点复用 `/opt/sealos-k8s-offline`。打包器验证固定的原始归档或内层清单和全部文件，仅复制清单内路径。
 
 ```bash
-# 使用本地原包，联网下载并校验 K9s 和 Ubuntu 22.04 的 6 个系统依赖
+# 使用本地原包，联网下载并校验 K9s、6 个 Ubuntu DEB 和 17 个 Rocky RPM
 python3 scripts/build-kit.py --release ./sealos-k8s-offline-amd64.tar.gz --download
 
-# 备选方式，已有原始解包目录、K9s 官方归档与六个 DEB 缓存，全程不联网
+# 备选方式，已有原始解包目录、K9s 官方归档、DEB 与 RPM 缓存，全程不联网
 python3 scripts/build-kit.py --base-dir /opt/sealos-k8s-offline \
   --k9s-archive /mnt/offline/k9s_Linux_amd64.tar.gz \
-  --debs /var/cache/apt/archives -o sealos-rebuilt.tar
+  --debs /var/cache/apt/archives --rpms /mnt/offline/rocky-rpms -o sealos-rebuilt.tar
 
 # 已经保有 v1.0.0 原目录的主机可以只接收增量包
 python3 scripts/build-kit.py --overlay --download
 ```
 
-`--download` 仅用于备料机，下载固定摘要的 [K9s v0.60.0 Linux amd64 归档](https://github.com/derailed/k9s/releases/download/v0.60.0/k9s_Linux_amd64.tar.gz) 和 Ubuntu 依赖。使用 `--k9s-archive` 可直接提供本地 K9s 原包。归档保存在 `tools/k9s_Linux_amd64.tar.gz`，由 `scripts/k9s_tool.py` 固定归档和程序的 SHA-256。Ubuntu 下载源支持 `--mirror https://镜像站/ubuntu`。目标机不需要运行打包器。`--debs` 根据摘要匹配已有的六个包，不会将缓存里的其他包带入交付物。需要额外传递依赖时，使用 `--host-packages DIR` 指定自行准备和验证过的完整系统依赖集，替换默认依赖。DIR 包含三行的 `HOST-OS.txt`（ID、VERSION_ID、uname -m）、`packages/*.deb` 或 `packages/*.rpm` 及覆盖这些文件的相对路径 `SHA256SUMS`。其他发行版要独立验证内核、包管理器和依赖，不能直接混用 Ubuntu 软件包。
+`--download` 仅用于备料机，下载固定摘要的 [K9s v0.60.0 Linux amd64 归档](https://github.com/derailed/k9s/releases/download/v0.60.0/k9s_Linux_amd64.tar.gz) 和两套主机依赖。使用 `--k9s-archive` 可直接提供本地 K9s 原包。归档保存在 `tools/k9s_Linux_amd64.tar.gz`，由 `scripts/k9s_tool.py` 固定归档和程序的 SHA-256。Ubuntu 下载源支持 `--mirror https://镜像站/ubuntu`。目标机不需要运行打包器。`--debs` 根据摘要匹配已有的六个包，不会将缓存里的其他包带入交付物。需要额外传递依赖时，使用 `--host-packages DIR` 指定自行准备和验证过的完整系统依赖集，替换默认依赖。DIR 包含三行的 `HOST-OS.txt`（ID、VERSION_ID、uname -m）、`packages/*.deb` 或 `packages/*.rpm` 及覆盖这些文件的相对路径 `SHA256SUMS`。其他发行版要独立验证内核、包管理器和依赖，不能直接混用 Ubuntu 软件包。
+
+打包时使用 `--download` 或提供 `--rpms DIR` 自动包含 Rocky 9.0 配套依赖。两者都省略时保留原单系统离线构建方式。混合包中 `host-packages/` 为首台 Master 使用的主依赖，额外依赖位于 `host-profiles/<ID>-<VERSION_ID>-<架构>/host-packages/`。用 `--extra-host-packages DIR` 加入额外的已校验系统依赖，可重复传入，每个系统指纹仅允许一套。其他 Rocky 小版本或系统库组合需要单独备料并验证。
+
+`scripts/rocky-9.0-x86_64.lock` 固定了这次 Rocky 云镜像的 RPM 路径和摘要。该镜像报告 9.0，部分已装库来自 EL9.3。清单包含匹配这组库的 openldap-compat、sssd-nfs-idmap 和签名的 socat。可用 `--rocky-mirror` 指定保留相同目录结构的镜像站。建议保存完整缓存以免上游版本轮换。Worker 必须已经信任发行版签名密钥。预检使用 rpmkeys 和关闭所有仓库及插件的 DNF 测试事务，匹配的已装版本复用，不自动替换冲突版本。
 
 完整包默认输出 `sealos-kit-amd64.tar` 及 `.sha256`。增量包包含运行脚本、README、K9s 官方归档和系统依赖，在已有原包的主机上这样接入。确保 `/opt/sealos-kit` 尚不存在。
 

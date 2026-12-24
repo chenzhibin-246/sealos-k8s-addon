@@ -9,6 +9,7 @@ import tempfile
 import urllib.request
 
 import k9s_tool
+import profiles
 from offline import digest, require, verify_files
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +72,34 @@ def prepare_packages(dest, args):
         f"{digest(p)}  {p.relative_to(dest)}\n" for p in files))
 
 
+def extra_packages(kit, args):
+    dest = kit / "host-profiles"
+    primary = profiles.profile((kit / "host-packages/HOST-OS.txt").read_text())
+    for source in args.extra_host_packages:
+        require(profiles.profile((source / "HOST-OS.txt").read_text()) != primary,
+                "同一系统不能有两套依赖")
+        profiles.copy_profile(source.resolve(), dest)
+    key = "rocky-9.0-x86_64"
+    if primary == key or (dest / key).exists() or not (args.rpms or args.download):
+        return
+    folder = dest / key / "host-packages"
+    (folder / "packages").mkdir(parents=True)
+    os_file = folder / "HOST-OS.txt"
+    os_file.write_text("rocky\n9.0\nx86_64\n")
+    manifest = [f"{digest(os_file)}  HOST-OS.txt"]
+    lock = ROOT / "scripts" / (key + ".lock")
+    for line in lock.read_text().splitlines():
+        sha, path = line.split("  ")
+        target = folder / "packages" / Path(path).name
+        if args.rpms and (args.rpms / target.name).is_file():
+            shutil.copyfile(args.rpms / target.name, target)
+        fetch(args.rocky_mirror.rstrip("/") + "/" + path, target, sha, args.download)
+        manifest.append(f"{sha}  packages/{target.name}")
+    require(len(manifest) == 18, "Rocky 锁定清单不完整")
+    (folder / "SHA256SUMS").write_text("\n".join(manifest) + "\n")
+    verify_files(folder, host=True)
+
+
 def normalize(info):
     info.uid = info.gid = info.mtime = 0
     info.uname = info.gname = "root"
@@ -86,12 +115,14 @@ def build(args):
         kit = Path(tmp) / "sealos-kit"
         scripts = kit / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("cluster.py", "offline.py", "k9s_tool.py", "reset.py", "reset_network.py"):
+        for name in ("cluster.py", "offline.py", "k9s_tool.py", "reset.py", "reset_network.py",
+                     "profiles.py", "worker.py", "removal.py", "access.py"):
             shutil.copyfile(ROOT / "scripts" / name, scripts / name)
         shutil.copyfile(ROOT / "README.md", kit / "README.md")
         prepare_k9s(kit / "tools", args.k9s_archive, args.download)
         prepare_packages(kit / "host-packages", args)
         verify_files(kit / "host-packages", host=True)
+        extra_packages(kit, args)
         base = kit / "sealos-k8s-offline"
         if args.base_dir:
             for name in verify_files(args.base_dir) + ["SHA256SUMS"]:
@@ -132,6 +163,10 @@ if __name__ == "__main__":
     parser.add_argument("--k9s-archive", type=Path, help="本地 K9s Linux amd64 官方 tar.gz")
     parser.add_argument("--debs", type=Path, default=Path("debs"), help="六个 Jammy 包的缓存目录")
     parser.add_argument("--host-packages", type=Path, help="替换默认系统依赖，包含完整校验清单")
+    parser.add_argument("--rpms", type=Path, help="Rocky 9.0 锁定 RPM 缓存目录")
+    parser.add_argument("--rocky-mirror", default="https://dl.rockylinux.org")
+    parser.add_argument("--extra-host-packages", type=Path, action="append", default=[],
+                        help="额外发行版的完整系统依赖目录，可重复")
     parser.add_argument("--mirror", default="https://archive.ubuntu.com/ubuntu")
     parser.add_argument("-o", "--output", type=Path)
     try:
