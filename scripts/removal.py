@@ -7,6 +7,7 @@ import subprocess as sp
 import tempfile
 
 import cluster as c
+import rejoin
 from offline import KEY, KIT, STATE, digest, ipv4, read, require, run
 
 JOURNAL = STATE / "remove.pending.json"
@@ -90,6 +91,8 @@ def finish(job):
     c.etcd(job["master"], left)
     call(job, "finish")
     c.verify(job["master"])
+    if job.get("rejoin"):
+        rejoin.stage(job["rejoin"], c.ssh)
     JOURNAL.unlink()
     c.cleanup([{"ip": target["ip"], "stage": job["stage"]}])
     print("Worker 已移除，剩余节点验收通过", target["ip"], target["uid"])
@@ -116,7 +119,8 @@ def cancel_pending(job):
     print("已取消未执行的移除并恢复调度")
 
 
-def remove(master, address, expected, plan=False, cancel=False):
+def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=False, retire=()):
+    require(not retire or prepare_rejoin, "旧公钥回收需要 --prepare-rejoin")
     require(not c.PENDING.exists() and not (STATE / "bootstrap.pending.json").exists(),
             "请先处理现有安装或扩容任务")
     if JOURNAL.exists():
@@ -150,6 +154,10 @@ def remove(master, address, expected, plan=False, cancel=False):
                "ca": digest(Path(c.CA)), "admin": digest(Path(c.CONFIG)),
                "pods": pods, "services": services()}
         call(job, "stage")
+        if prepare_rejoin:
+            job["rejoin"] = rejoin.check(master, target, retire, c.ssh)
+            job["rejoin"]["cluster"] = uid
+            print("已核实重加目标和待轮换部署公钥", address)
         cmd = ["sealos", "delete", "--cluster", "default", "--nodes", ipv4(address)]
         print("仅移除目标 Worker", *cmd, flush=True)
         if plan:

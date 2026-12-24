@@ -112,7 +112,7 @@ class Mixed(unittest.TestCase):
                 patch.object(c, "remote", side_effect=lambda who, ip, act: actions.append(act)):
             node = dict(NODE)
             c.finalize_kubelet(node, FIRST, "worker")
-            self.assertEqual(actions, ["serving", "tls", "serving"])
+            self.assertEqual(actions, ["serving", "dns-stop", "tls", "serving"])
             self.assertEqual(node["worker_admin_sha"], "sha")
 
     def test_first_contact_never_trusts_unverified_scan(self):

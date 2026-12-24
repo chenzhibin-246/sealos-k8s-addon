@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 
 import access
+import rejoin
 import profiles
 import k9s_tool
 import reset
@@ -149,7 +150,7 @@ def guard(ip):
     uid = (STATE / "cluster.uid").read_text().strip()
     require(uid and uid == get("namespace", "kube-system")["metadata"]["uid"],
             "kube-system UID 与安装记录不匹配")
-    require(kube("get", "--raw=/readyz") == "ok", "API 未就绪")
+    wait_for("API /readyz", lambda: kube("get", "--raw=/readyz") == "ok", 45)
     declared = cluster_hosts(CLUSTER.read_text())
     nodes = inventory()
     require(next(iter(declared)) == ip and match(identity(ip), nodes.get(ip)),
@@ -520,6 +521,7 @@ def finalize_kubelet(who, ip, role):
         serving(who)
     if role == "worker":
         who["worker_admin_sha"] = host.digest(Path(CONFIG))
+    remote(who, ip, "dns-stop")
     remote(who, ip, "tls")
     serving(who)
 
@@ -548,6 +550,18 @@ def finish_add(ip, job, retry=False):
     cleanup(job["targets"])
 
 
+def load_join_images(node, master):
+    # kubeadm waits for kubelet. Retry inside the importer before that wait
+    # can expire. The remote helper verifies machine-id and hashes each time.
+    try:
+        remote(node, master, "images")
+    except sp.CalledProcessError as exc:
+        if exc.returncode != 75:
+            raise
+        print("运行时工具写入冲突，自动重试本节点镜像导入", node["ip"], flush=True)
+        remote(node, master, "images")
+
+
 def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
     require(not PENDING.exists(), "有未完成的扩容，请检查后运行 finish-add")
     require(not (STATE / "bootstrap.pending.json").exists(), "请先完成首节点安装验收")
@@ -565,10 +579,15 @@ def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
             "请先启用集群 kubelet serving TLS bootstrap")
     names = host.files_to_send()
     verify(ip)
+    staged = [a for a in addresses if os.path.lexists(rejoin.location(a))]
+    if staged:
+        require(role == "worker" and not plan, "已准备重加，请直接 add-worker，不混用 --plan")
     if bootstrap_key or fingerprint:
         require(bootstrap_key and fingerprint and len(addresses) == 1 and not plan,
                 "首次 SSH 认证请对单台主机同时传入 --bootstrap-key 和 --host-fingerprint，不支持 --plan")
         access.bootstrap(ip, addresses[0], bootstrap_key, fingerprint, ssh, append_line)
+    for address in staged:
+        rejoin.consume(ip, address, ssh)
     cmd = add_command(role, addresses)
     targets = [{"ip": addr} for addr in addresses]
     job = {"uid": uid, "master": ip, "role": role, "targets": targets}
@@ -591,10 +610,13 @@ def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
         if not PENDING.exists():
             cleanup(targets)
 
-    # Watch for containerd during join. Cilium must be available before Ready.
+    # Watch for containerd during join. Never replay sealos add. Only the
+    # explicit remote temporary failure (EX_TEMPFAIL) allows reimport.
     try:
+        for node in targets:
+            remote(node, ip, "dns-start")
         with futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            tasks = [pool.submit(remote, node, ip, "images") for node in targets]
+            tasks = [pool.submit(load_join_images, node, ip) for node in targets]
             run(*cmd, sealos_log=True)
             for task in tasks:
                 task.result()
@@ -618,6 +640,8 @@ def reset_or_reinstall(args):
               "将删除集群、工作负载和 etcd 数据", flush=True)
         require(not volumes or args.plan or args.allow_storage_loss,
                 "存在 PV/PVC，拒绝清理。核对备份和存储回收策略后才可使用 --allow-storage-loss")
+        if args.action == "reinstall":
+            rejoin.precheck(ip, uid, ssh)
         reset.execute(ip, uid, get("svc", "-A")["items"], args.plan, args.allow_storage_loss)
     if not args.plan and args.action == "reinstall":
         print("开始离线重装", flush=True)
@@ -639,6 +663,9 @@ def cli():
             sub.add_argument("--expect-cluster-uid", help="确认要删除的 kube-system UID")
             sub.add_argument("--allow-storage-loss", action="store_true", help="允许删除带有 PV/PVC 的集群")
         if name == "remove-worker":
+            sub.add_argument("--prepare-rejoin", action="store_true", help="为重装后重新加入暂存限时授权")
+            sub.add_argument("--retire-key", action="append", default=[],
+                             help="回收额外的历史部署公钥，指定已核实的 SHA256 指纹，可重复")
             sub.add_argument("--ip", type=ipv4, required=True, help="单个待移除 Worker 的内网 IP")
             sub.add_argument("--plan", "--dry-run", action="store_true", help="预演并核对节点 UID")
             sub.add_argument("--cancel", action="store_true", help="核实尚未删除后，撤销本次封锁")
@@ -651,12 +678,15 @@ def cli():
         if name == "install-k9s":
             sub.add_argument("--replace", action="store_true", help="备份并替换 /usr/local/bin/k9s")
         if name == "verify":
+            sub.add_argument("--nfs-server", help="用于临时动态 PVC 验收的 NFS IPv4 地址")
+            sub.add_argument("--nfs-share", help="用于验收的专用 NFSv4.1 共享路径")
             sub.add_argument("--k9s-ui", action="store_true", help="核对只读 K9s 节点和系统 Pod 界面")
             sub.add_argument("--smoke", action="store_true", help="创建临时资源逐节点验证数据路径")
     args = parser.parse_args()
     host.linux()
     ip = args.master_ip
     if args.action == "verify":
+        require(bool(args.nfs_share) == bool(args.nfs_server), "请同时指定 --nfs-server 和 --nfs-share")
         verify(ip, list(guard(ip)[1]) if args.smoke else [])
         if args.k9s_ui:
             k9s_tool.verify_view("nodes", [n["name"] for n in inventory().values()], CONFIG)
@@ -664,6 +694,9 @@ def cli():
                     if p["metadata"]["namespace"] in ("kube-system", "ingress-nginx")
                     and not p["metadata"].get("deletionTimestamp") and p["status"]["phase"] == "Running"]
             k9s_tool.verify_view("pods", pods, CONFIG)
+        if args.nfs_server:
+            import storage_check
+            storage_check.test(ip, guard(ip)[1], args.nfs_server, args.nfs_share, CONTROLLER, CONFIG)
         return
     if args.action == "check":
         install(ip, check=True)
@@ -678,7 +711,8 @@ def cli():
         elif reset.JOURNAL.exists():
             raise RuntimeError("有未完成的 reset，请先用原始 UID 完成清理")
         elif args.action == "remove-worker":
-            removal.remove(ip, args.ip, args.expect_node_uid, args.plan, args.cancel)
+            removal.remove(ip, args.ip, args.expect_node_uid, args.plan, args.cancel,
+                           args.prepare_rejoin, args.retire_key)
         elif args.action == "install-k9s":
             guard(ip)
             k9s_tool.install(replace=args.replace)
