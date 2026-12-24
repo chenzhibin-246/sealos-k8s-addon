@@ -1,0 +1,273 @@
+"""共享的离线节点操作。只在本机执行，由 cluster.py 协调。"""
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+KIT = Path(__file__).resolve().parents[1]
+BASE = KIT / "sealos-k8s-offline"
+BUNDLE = BASE / "offline-bundle"
+DEPS = KIT / "host-packages"
+CHECK = BASE / "check-single-node-host.sh"
+MANIFEST = "8aff53f822c3bc35f972849300b99d2b436d4b3f72ee75c60b8c36ac47f04764"
+STATE = Path("/var/lib/sealos-k8s-setup")
+KEY = Path("/root/.ssh/id_sealos-install")
+SYSCTL = Path("/etc/sysctl.d/99-sealos-k8s-preflight.conf")
+FORWARD = "net.ipv4.ip_forward = 1\n"
+IMAGES = ("cilium", "cilium-operator", "cilium-envoy", "ingress-nginx-controller",
+          "ingress-nginx-webhook-certgen", "k8s-addon-images-amd64")
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def run(*cmd, capture=False, **kwargs):
+    if capture:
+        kwargs["stdout"] = sp.PIPE
+    result = sp.run(cmd, text=True, check=True, **kwargs)
+    return result.stdout.strip() if capture else None
+
+
+def read(*cmd, **kwargs):
+    return run(*cmd, capture=True, **kwargs)
+
+
+def wait_for(label, probe, timeout=180):
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            result = probe()
+            if result:
+                return result
+        except (sp.CalledProcessError, sp.TimeoutExpired) as exc:
+            if time.monotonic() >= until:
+                raise RuntimeError(f"{label} 超时") from exc
+        require(time.monotonic() < until, f"{label} 超时")
+        time.sleep(4)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as src:
+        for block in iter(lambda: src.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def verify_files(folder, host=False):
+    manifest = folder / "SHA256SUMS"
+    if folder.is_symlink():
+        require(not host and folder.resolve() == Path("/opt/sealos-k8s-offline"),
+                "只允许指向原始 /opt/sealos-k8s-offline 目录")
+    require(not manifest.is_symlink(), "清单不能为符号链接")
+    if not host:
+        require(digest(manifest) == MANIFEST, "v1.0.0 离线包清单不匹配")
+    names = []
+    for line in manifest.read_text().splitlines():
+        match = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9_./%+~-]+)", line)
+        require(match, f"清单格式错误 {manifest}")
+        sha, name = match.groups()
+        path = folder / name
+        require(not Path(name).is_absolute() and ".." not in Path(name).parts and
+                name == str(Path(name)) and name not in names and
+                path.resolve() == folder.resolve() / name and path.is_file(),
+                f"无效文件 {name}")
+        if host:
+            require(name == "HOST-OS.txt" or
+                    re.fullmatch(r"packages/[\w.%+~-]+\.(deb|rpm)", name),
+                    f"不支持的系统包 {name}")
+        require(digest(path) == sha, f"摘要不匹配 {name}")
+        names.append(name)
+    if host:
+        listed = {"packages/" + f.name for f in (folder / "packages").iterdir()}
+        require(listed and listed | {"HOST-OS.txt"} == set(names), "系统包文件与清单不一致")
+    return names
+
+
+def files_to_send():
+    names = ["scripts/offline.py"]
+    for folder in (BASE, DEPS):
+        for name in verify_files(folder, host=folder == DEPS) + ["SHA256SUMS"]:
+            names.append(str((folder / name).relative_to(KIT)))
+    return names
+
+
+def linux():
+    require(platform.system() == "Linux" and platform.machine() == "x86_64"
+            and os.geteuid() == 0, "请在 Linux x86_64 主机以 root 执行")
+    os.environ.update(HOME="/root", NO_COLOR="1", LC_ALL="C",
+                      PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                      KUBECONFIG="/etc/kubernetes/admin.conf")
+    for key in ("CHECK_HOST_LIB_ONLY", "SEALOS_K8S_STATE_DIR", "BASH_ENV",
+                "HELM_KUBECONTEXT", "HELM_KUBEAPISERVER", "HELM_KUBETOKEN"):
+        os.environ.pop(key, None)
+
+
+def ipv4(value):
+    ip = ipaddress.IPv4Address(value)
+    require(any(ip in ipaddress.ip_network(net) for net in
+                ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+            and ip not in ipaddress.ip_network("10.96.0.0/22"),
+            f"需要与集群网段不重叠的私网 IPv4 地址 {value}")
+    return str(ip)
+
+
+def identity(ip):
+    ipv4(ip)
+    local = read("ip", "-4", "-o", "address", "show", "scope", "global")
+    require(re.search(r"\binet " + re.escape(ip) + r"/", local), f"本机未配置 {ip}")
+    name = socket.gethostname().lower()
+    mid = Path("/etc/machine-id").read_text().strip()
+    require(re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", name)
+            and re.fullmatch("[0-9a-f]{32}", mid), "无效的 hostname 或 machine-id")
+    return {"ip": ip, "name": name, "machine": mid}
+
+
+def clean_host():
+    for name in ("/etc/kubernetes", "/var/lib/kubelet", "/etc/cni/net.d", "/var/lib/etcd",
+                 "/var/lib/containerd", "/var/lib/sealos", "/root/.sealos",
+                 "/root/.kube/config", "/run/containerd/containerd.sock", STATE):
+        p = Path(name)
+        require(not p.is_symlink() and (not p.exists() or
+                (p.is_dir() and not any(p.iterdir()))), f"检测到已有状态 {p}，禁止覆盖")
+    for cmd in ("containerd", "kubelet"):
+        require(not shutil.which(cmd), f"检测到已有 {cmd}")
+    require(len(Path("/proc/swaps").read_text().splitlines()) <= 1, "请先关闭 swap")
+    require(not SYSCTL.is_symlink() and (not SYSCTL.exists() or
+            SYSCTL.read_text() == FORWARD), f"已有不同配置 {SYSCTL}")
+    for cmd in ("ssh", "ssh-keygen", "ip", "ss", "modprobe", "iptables", "sysctl",
+                "bash", "systemctl", "tar", "openssl", "sha256sum", "curl"):
+        require(shutil.which(cmd), f"基础系统缺少 {cmd}")
+    links = read("ip", "-o", "link", "show")
+    require(not re.search(r": (cilium_host|cilium_net|kube-ipvs0)[:@]", links), "残留集群网卡")
+    for args in (["iptables-save"], ["nft", "list", "ruleset"]):
+        if shutil.which(args[0]):
+            require(not re.search("KUBE-|CILIUM_", read(*args)), "检测到集群网络规则")
+
+
+def host_check(ip, final=False):
+    run("bash", CHECK, "check", "--master-ip", ip, "--sealos-version", "5.1.1",
+        "--ssh-user", "root", "--ssh-port", "22", "--ssh-auth", "key",
+        "--cni", "cilium", "--ingress-hostnetwork", *(["--check-nfs"] if final else []))
+
+
+def preflight(ip, master=None):
+    who = identity(ip)
+    clean_host()
+    host_check(ip)
+    run("bash", BASE / "install-host-packages-offline.sh", "--check", DEPS)
+    debs = sorted((DEPS / "packages").glob("*.deb"))
+    if debs:
+        run("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o",
+            "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
+            "--no-install-recommends", "-s", "install", *debs)
+    if master:
+        for port in (6443, 5000):
+            with socket.create_connection((ipv4(master), port), timeout=6):
+                print(f"已连接首台控制面 {master}:{port}")
+    return who
+
+
+def prepare(ip):
+    run("bash", BASE / "install-host-packages-offline.sh", "--install", DEPS)
+    for cmd in ("mount.nfs", "conntrack", "socat"):
+        require(shutil.which(cmd), f"系统离线依赖不完整，缺少 {cmd}")
+    if not SYSCTL.exists():
+        with SYSCTL.open("x") as f:
+            f.write(FORWARD)
+    run("sysctl", "-p", SYSCTL)
+    require(read("sysctl", "-n", "net.ipv4.ip_forward") == "1", "IPv4 转发未启用")
+    host_check(ip, final=True)
+
+
+def bootstrap_yaml(text):
+    cert_paths = re.findall(r"^(?:tlsCertFile|tlsPrivateKeyFile):(.*)$", text, re.M)
+    require(len(re.findall(r"^kind: KubeletConfiguration$", text, re.M)) == 1 and
+            all(p.strip() in ("", '""', "''") for p in cert_paths),
+            "非标准 kubelet 配置或存在自定义证书")
+    field = "serverTLSBootstrap: true"
+    if re.search("^serverTLSBootstrap:", text, re.M):
+        require(len(re.findall("^serverTLSBootstrap:", text, re.M)) == 1 and
+                re.search(r"^serverTLSBootstrap: (true|false)$", text, re.M),
+                "无法解析 serverTLSBootstrap")
+        return re.sub("^serverTLSBootstrap: .*?$", field, text, flags=re.M)
+    return text.rstrip() + "\n" + field + "\n"
+
+
+def local_tls():
+    cfg = Path("/var/lib/kubelet/config.yaml")
+    require(cfg.is_file() and not cfg.is_symlink(), "找不到标准 kubelet 配置")
+    old = cfg.read_text()
+    new = bootstrap_yaml(old)
+    if old != new:
+        with tempfile.NamedTemporaryFile(mode="w", dir=cfg.parent, delete=False) as dst:
+            dst.write(new)
+        os.replace(dst.name, cfg)
+        run("systemctl", "restart", "kubelet")
+
+
+def image_refs():
+    # Reuse the exact chart inventory in the pinned, checksum-verified v1 script.
+    images = CHECK.read_text().split("<<'EXPECTED_IMAGES'\n", 1)[1].split("\nEXPECTED_IMAGES")[0]
+    refs = {ref.split("@")[0] for ref in images.splitlines()}
+    require(len(refs) == 12, "离线镜像清单异常")
+    return refs
+
+
+def check_images():
+    actual = set(read("ctr", "-n", "k8s.io", "images", "list", "-q").splitlines())
+    missing = image_refs() - actual
+    require(not missing, f"containerd 缺少 {sorted(missing)}")
+    print("containerd/k8s.io 已核对全部 12 个插件镜像")
+
+
+def import_images():
+    wait_for("containerd", lambda: shutil.which("ctr") and
+             read("ctr", "-n", "k8s.io", "version", timeout=10, stderr=sp.DEVNULL), 900)
+    for name in IMAGES:
+        run("ctr", "-n", "k8s.io", "images", "import", BUNDLE / "images" / (name + ".tar"),
+            stdout=sp.DEVNULL, timeout=300)
+    check_images()
+
+
+def remote_main():
+    parser = argparse.ArgumentParser(description="内部节点操作，由首个 Master 调用")
+    parser.add_argument("action", choices=["check", "prepare", "images", "tls"])
+    parser.add_argument("ip", type=ipv4)
+    parser.add_argument("master", type=ipv4)
+    parser.add_argument("machine", nargs="?")
+    args = parser.parse_args()
+    linux()
+    who = identity(args.ip)
+    if args.action != "check":
+        require(args.machine == who["machine"], "远端机器标识变化")
+    if args.action in ("check", "prepare"):
+        files_to_send()
+        preflight(args.ip, args.master)
+        if args.action == "prepare":
+            prepare(args.ip)
+        print(json.dumps(who))
+    elif args.action == "images":
+        verify_files(BASE)
+        import_images()
+    else:
+        local_tls()
+
+
+if __name__ == "__main__":
+    try:
+        remote_main()
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+        sys.exit(f"新节点操作失败 {exc}")
