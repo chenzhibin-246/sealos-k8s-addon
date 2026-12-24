@@ -107,6 +107,56 @@ class Safety(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 h.verify_files(folder, host=True)
 
+    def test_restore_bootstrap_ports_after_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ports = Path(tmp) / "ip_local_reserved_ports"
+            for old in ["", "8000,10000-10010"]:
+                ports.write_text(old + "\n")
+                with patch.object(h, "Path", return_value=ports), self.assertRaisesRegex(ValueError, "test"):
+                    with h.reserve_bootstrap_ports():
+                        self.assertIn("10248-10250", ports.read_text())
+                        self.assertIn(old, ports.read_text())
+                        raise ValueError("test")
+                self.assertEqual(ports.read_text(), old + "\n")
+
+    def test_private_apt_cache_uses_deb_metadata_and_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(h, "DEPS", Path(tmp)):
+            deps = Path(tmp)
+            (deps / "packages").mkdir()
+            files = ["HOST-OS.txt", "packages/local.deb"]
+            for name in files:
+                (deps / name).write_bytes(b"verified")
+            (deps / "SHA256SUMS").write_text("".join(
+                f"{h.digest(deps / name)}  {name}\n" for name in files))
+            caches = []
+            def inspect(*cmd, env):
+                self.assertIn("--install", cmd)
+                config = Path(env["APT_CONFIG"]).read_text()
+                cache = Path(config.split('"')[1])
+                caches.append(cache)
+                self.assertTrue((cache / "partial").is_dir())
+                self.assertEqual((cache / "libnfsidmap1_1%3a2.6.1-1ubuntu1.2_amd64.deb").read_bytes(),
+                                 b"verified")
+                raise subprocess.CalledProcessError(1, cmd)
+            tempdir = tempfile.TemporaryDirectory
+            with patch.object(h.tempfile, "TemporaryDirectory", side_effect=lambda **kw: tempdir(dir=tmp)), \
+                 patch.object(h, "read", return_value="libnfsidmap1_1:2.6.1-1ubuntu1.2_amd64"), \
+                 patch.object(h, "run", side_effect=inspect) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    h.install_host_packages()
+                self.assertFalse(caches[0].exists())
+                (deps / files[1]).write_bytes(b"tampered")
+                with self.assertRaisesRegex(RuntimeError, "摘要"):
+                    h.install_host_packages()
+                run.assert_called_once()
+
+    def test_rpm_uses_unmodified_installer(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(h, "DEPS", Path(tmp)), \
+             patch.object(h, "run") as run:
+            h.install_host_packages()
+            run.assert_called_once_with("bash", h.BASE / "install-host-packages-offline.sh",
+                                        "--install", Path(tmp))
+
     def test_pinned_v1_script(self):
         source = ROOT / "scripts/check-single-node-host.sh"
         self.assertEqual(h.digest(source),
@@ -116,6 +166,27 @@ class Safety(unittest.TestCase):
         text = source.read_text()
         self.assertIn('--masters "$MASTER_IP"', text)
         self.assertNotIn("--single", text)
+
+    def test_cilium_import_uses_chart_repositories_and_checks_cri(self):
+        with patch.object(h, "CHECK", ROOT / "scripts/check-single-node-host.sh"):
+            refs = h.image_refs(digests=True)
+            self.assertEqual(len(refs), 3)
+            with patch.object(h, "read", side_effect=lambda *a, **kw: json.dumps(
+                    {"status": {"repoDigests": [a[-1]]}})) as inspect, patch.object(h, "run") as run:
+                h.import_cilium()
+                self.assertEqual({x.args for x in inspect.call_args_list},
+                                 {("crictl", "inspecti", ref) for ref in refs})
+                self.assertEqual({x.args for x in run.call_args_list}, {
+                    ("ctr", "-n", "k8s.io", "images", "import", "--base-name", repo, "--digests",
+                     h.BUNDLE / "images" / (name + ".tar"))
+                    for name, repo in h.CILIUM_REPOS.items()})
+            tags = h.image_refs()
+            self.assertEqual(len(tags), 12)
+            with patch.object(h, "read", return_value="\n".join(tags)):
+                with self.assertRaisesRegex(RuntimeError, "@sha256"):
+                    h.check_images()
+            with patch.object(h, "read", return_value="\n".join(tags | refs)):
+                h.check_images()
 
     def test_runner_output_modes(self):
         self.assertEqual(h.read(sys.executable, "-c", "print(12)"), "12")
@@ -204,13 +275,14 @@ class Workflow(unittest.TestCase):
         self.addCleanup(ctx.close)
         self.tmp = Path(ctx.enter_context(tempfile.TemporaryDirectory()))
         self.events = []
+        ctx.enter_context(patch.object(h, "reserve_bootstrap_ports"))
         key = self.tmp / "ssh"
         key.touch(mode=0o600)
         for name, val in {"STATE": self.tmp, "PENDING": self.tmp / "add.pending.json",
                           "KEY": key, "CLUSTER": self.tmp / "Clusterfile"}.items():
             ctx.enter_context(patch.object(c, name, val))
         c.CLUSTER.touch()
-        for module, funcs in ((h, ["clean_host", "files_to_send", "preflight", "prepare"]),
+        for module, funcs in ((h, ["clean_host", "files_to_send", "preflight", "prepare", "import_cilium"]),
                               (c, ["self_ssh", "install_helm", "ensure_bootstrap",
                                    "serving", "verify", "cleanup"])):
             for name in funcs:
@@ -235,7 +307,7 @@ class Workflow(unittest.TestCase):
         c.install(IP)
         self.assertEqual(self.events, ["clean_host", "files_to_send", "k9s-preflight", "preflight", "prepare",
                          "self_ssh", "install-k8s", "install_helm", "k9s-install", "ensure_bootstrap",
-                         "serving", "install-addons", "verify"])
+                         "serving", "import_cilium", "install-addons", "verify"])
         self.assertFalse((self.tmp / "bootstrap.pending.json").exists())
 
     def test_check_no_writes(self):
