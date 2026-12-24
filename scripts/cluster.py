@@ -550,6 +550,18 @@ def finish_add(ip, job, retry=False):
     cleanup(job["targets"])
 
 
+def load_join_images(node, master):
+    # kubeadm waits for kubelet. Retry inside the importer before that wait
+    # can expire. The remote helper verifies machine-id and hashes each time.
+    try:
+        remote(node, master, "images")
+    except sp.CalledProcessError as exc:
+        if exc.returncode != 75:
+            raise
+        print("运行时工具写入冲突，自动重试本节点镜像导入", node["ip"], flush=True)
+        remote(node, master, "images")
+
+
 def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
     require(not PENDING.exists(), "有未完成的扩容，请检查后运行 finish-add")
     require(not (STATE / "bootstrap.pending.json").exists(), "请先完成首节点安装验收")
@@ -600,28 +612,18 @@ def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
 
     # Watch for containerd during join. Never replay sealos add. Only the
     # explicit remote temporary failure (EX_TEMPFAIL) allows reimport.
-    retry_images = False
     try:
         for node in targets:
             remote(node, ip, "dns-start")
         with futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            tasks = [pool.submit(remote, node, ip, "images") for node in targets]
+            tasks = [pool.submit(load_join_images, node, ip) for node in targets]
             run(*cmd, sealos_log=True)
             for task in tasks:
-                try:
-                    task.result()
-                except sp.CalledProcessError as exc:
-                    if exc.returncode != 75:
-                        raise
-                    retry_images = True
+                task.result()
     finally:
         if CLUSTER.is_file():
             CLUSTER.chmod(0o600)
-    if retry_images:
-        print("Sealos 已成功，核实节点身份后自动重试离线镜像导入")
-        finish_add(ip, job, retry=True)
-    else:
-        finish_add(ip, job)
+    finish_add(ip, job)
 
 
 def reset_or_reinstall(args):

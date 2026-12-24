@@ -330,26 +330,40 @@ def node_config(text, path):
 
 
 DNS_DROPIN = Path("/run/systemd/system/kubelet.service.d/91-sealos-bootstrap-dns.conf")
-DNS_OVERRIDE = ('[Service]\nEnvironment="KUBELET_CONFIG_ARGS=--config=/var/lib/kubelet/config.yaml '
+DNS_OVERRIDE = ('Environment="KUBELET_CONFIG_ARGS=--config=/var/lib/kubelet/config.yaml '
                 '--resolv-conf=/etc/resolv.conf"\n')
 
 
+def join_override(stage, local_dns):
+    require(re.fullmatch(r"/var/tmp/sealos-join\.[a-zA-Z0-9]{10}", str(stage)),
+            "kubelet 等待路径必须属于本次扩容")
+    # containerd starts before kubeadm. Gate only the new kubelet and never
+    # let it create DaemonSet pods before the local, verified images exist.
+    unit = ("[Service]\nTimeoutStartSec=180s\n"
+            f"ExecStartPre=/bin/sh -ec 'until test -f {stage}/images.ready; do sleep 1; done'\n")
+    return unit + (DNS_OVERRIDE if local_dns else "")
+
+
 def bootstrap_dns(enable):
-    """Override only the config argument during first startup on non-resolved hosts."""
+    """Gate first startup, and override the resolver on non-resolved hosts."""
     path = DNS_DROPIN
     require(path.resolve() == path and not path.is_symlink(), "拒绝修改链接 DNS 配置")
     if enable:
-        if resolver() != "/etc/resolv.conf":
-            return
+        local_dns = resolver() == "/etc/resolv.conf"
+        require(not os.path.lexists(KIT / "images.ready"), "扩容目录已有镜像完成标记")
+        content = join_override(KIT, local_dns)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x") as f:
-            f.write(DNS_OVERRIDE)
-        print("已在 kubelet 首次启动前设置本机 /etc/resolv.conf")
+            f.write(content)
+        print("已设置 kubelet 首次启动等待离线镜像校验")
+        if local_dns:
+            print("已在 kubelet 首次启动前设置本机 /etc/resolv.conf")
     elif path.exists():
-        require(path.is_file() and path.stat().st_uid == 0 and path.read_text() == DNS_OVERRIDE,
+        require(path.is_file() and path.stat().st_uid == 0
+                and path.read_text() in (join_override(KIT, False), join_override(KIT, True)),
                 "临时 kubelet DNS 配置已变化")
         path.unlink()
-        print("已移除启动时的临时 DNS 配置")
+        print("已移除启动时的临时 DNS 和镜像等待配置")
     else:
         return
     run("systemctl", "daemon-reload")
@@ -466,6 +480,8 @@ def remote_main():
         verify_files(BASE)
         try:
             import_images()
+            (KIT / "images.ready").touch(mode=0o600)
+            print("离线镜像已核验，允许 kubelet 启动", flush=True)
         except OSError as exc:
             if exc.errno != errno.ETXTBSY:
                 raise

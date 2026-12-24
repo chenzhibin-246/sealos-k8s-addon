@@ -358,16 +358,16 @@ class Workflow(unittest.TestCase):
                 c.PENDING.unlink()
             self.assertEqual(finish.call_count, 2)
 
-    def test_temporary_image_error_retries_only_after_sealos(self):
+    def test_temporary_image_error_retries_before_kubelet_without_replaying_sealos(self):
         def run_remote(node, master, action):
             self.events.append("remote-" + action)
-            if action == "images":
+            if action == "images" and self.events.count("remote-images") == 1:
                 raise c.sp.CalledProcessError(75, "ssh")
 
         with patch.object(c, "remote", side_effect=run_remote), patch.object(c, "finish_add") as finish:
             c.add(IP, ["192.168.7.20"], "worker", False)
             finish.assert_called_once()
-            self.assertTrue(finish.call_args.kwargs["retry"])
+            self.assertEqual(self.events.count("remote-images"), 2)
             self.assertEqual(sum(isinstance(e, tuple) and e[:2] == ("sealos", "add")
                                  for e in self.events), 1)
             self.assertLess(self.events.index("remote-dns-start"), self.events.index("remote-images"))

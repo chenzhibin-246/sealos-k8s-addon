@@ -51,7 +51,8 @@ class Unattended(unittest.TestCase):
 
     def test_dns_override(self):
         p = self.root / "dropin" / "91.conf"
-        with patch.object(offline, "DNS_DROPIN", p), patch.object(offline, "run"), \
+        with patch.object(offline, "KIT", Path("/var/tmp/sealos-join.abcdefghij")), \
+                patch.object(offline, "DNS_DROPIN", p), patch.object(offline, "run"), \
                 patch.object(offline, "resolver", return_value="/etc/resolv.conf"):
             offline.bootstrap_dns(True)
             self.assertIn("--resolv-conf=/etc/resolv.conf", p.read_text())
@@ -61,6 +62,15 @@ class Unattended(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 offline.bootstrap_dns(False)
             self.assertEqual(p.read_text(), "owned by user")
+
+    def test_image_gate_bound_to_one_stage(self):
+        for flag in (True, False):
+            unit = offline.join_override("/var/tmp/sealos-join.abcdef0000", flag)
+            self.assertIn("/var/tmp/sealos-join.abcdef0000/images.ready", unit)
+            self.assertIn("TimeoutStartSec=180s", unit)
+            self.assertEqual("--resolv-conf" in unit, flag)
+        with self.assertRaises(RuntimeError):
+            offline.join_override("/tmp/untrusted; exit", True)
 
     def test_real_authorization_filter(self):
         auth = self.root / "authorized_keys"
