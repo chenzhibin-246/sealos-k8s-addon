@@ -1,5 +1,6 @@
 """共享的离线节点操作。只在本机执行，由 cluster.py 协调。"""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import ipaddress
 import json
@@ -24,8 +25,10 @@ STATE = Path("/var/lib/sealos-k8s-setup")
 KEY = Path("/root/.ssh/id_sealos-install")
 SYSCTL = Path("/etc/sysctl.d/99-sealos-k8s-preflight.conf")
 FORWARD = "net.ipv4.ip_forward = 1\n"
-IMAGES = ("cilium", "cilium-operator", "cilium-envoy", "ingress-nginx-controller",
-          "ingress-nginx-webhook-certgen", "k8s-addon-images-amd64")
+CILIUM_REPOS = {"cilium": "quay.io/cilium/cilium",
+                "cilium-operator": "quay.io/cilium/operator-generic",
+                "cilium-envoy": "quay.io/cilium/cilium-envoy"}
+IMAGES = ("ingress-nginx-controller", "ingress-nginx-webhook-certgen", "k8s-addon-images-amd64")
 
 
 def require(ok, message):
@@ -195,8 +198,53 @@ def preflight(ip, master=None):
     return who
 
 
+def install_host_packages():
+    cmd = ("bash", BASE / "install-host-packages-offline.sh", "--install", DEPS)
+    debs = sorted((DEPS / "packages").glob("*.deb"))
+    if not debs:
+        run(*cmd)
+        return
+    # Jammy's APT --no-download skips even the file transport. Supply the
+    # verified archives in a private cache, using the version *with* its epoch.
+    verify_files(DEPS, host=True)
+    with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="sealos-apt.") as tmp:
+        cache = Path(tmp) / "archives"
+        (cache / "partial").mkdir(parents=True)
+        for deb in debs:
+            name = read("dpkg-deb", "--show", "--showformat=${Package}_${Version}_${Architecture}", deb)
+            require(re.fullmatch(r"[a-z0-9.+-]+_[A-Za-z0-9.+:~-]+_[a-z0-9-]+", name),
+                    f"DEB 元数据异常 {deb.name}")
+            dest = cache / (name.replace(":", "%3a") + ".deb")
+            require(not dest.exists(), f"重复的 DEB 制品 {dest.name}")
+            shutil.copyfile(deb, dest)
+        config = Path(tmp) / "apt.conf"
+        config.write_text(f'Dir::Cache::archives "{cache}/";\n')
+        run(*cmd, env={**os.environ, "APT_CONFIG": str(config)})
+
+
+@contextmanager
+def reserve_bootstrap_ports():
+    # Sealos widens the ephemeral port range to 1024-65535 before kubeadm
+    # binds its listeners. Keep local registry connections off those ports.
+    path = Path("/proc/sys/net/ipv4/ip_local_reserved_ports")
+    before = path.read_text().strip()
+    ports = "2379-2380,5000,5050,6443,10248-10250,10256-10259"
+    path.write_text(",".join(filter(None, [before, ports])) + "\n")
+    active = path.read_text().strip()
+    print("初始化期间保留端口", active, flush=True)
+    try:
+        yield
+    finally:
+        if path.read_text().strip() == active:
+            path.write_text(before + "\n")
+            require(path.read_text().strip() == before, "临时端口保留设置恢复失败")
+            print("已恢复主机原有端口保留设置", flush=True)
+        else:
+            print("主机端口保留设置已被其他进程修改，请核对 ip_local_reserved_ports", file=sys.stderr)
+
+
 def prepare(ip):
-    run("bash", BASE / "install-host-packages-offline.sh", "--install", DEPS)
+    install_host_packages()
     for cmd in ("mount.nfs", "conntrack", "socat"):
         require(shutil.which(cmd), f"系统离线依赖不完整，缺少 {cmd}")
     if not SYSCTL.exists():
@@ -233,24 +281,50 @@ def local_tls():
         run("systemctl", "restart", "kubelet")
 
 
-def image_refs():
+def image_refs(digests=False):
     # Reuse the exact chart inventory in the pinned, checksum-verified v1 script.
     images = CHECK.read_text().split("<<'EXPECTED_IMAGES'\n", 1)[1].split("\nEXPECTED_IMAGES")[0]
     refs = {ref.split("@")[0] for ref in images.splitlines()}
     require(len(refs) == 12, "离线镜像清单异常")
+    if digests:
+        pinned = set()
+        for image in images.splitlines():
+            tag, _, sha = image.partition("@")
+            if sha:
+                require(re.fullmatch("sha256:[0-9a-f]{64}", sha), f"镜像摘要异常 {image}")
+                pinned.add(tag.rsplit(":", 1)[0] + "@" + sha)
+        require(len(pinned) == 3 and {p.split("@")[0] for p in pinned} == set(CILIUM_REPOS.values()),
+                "Cilium 镜像摘要清单异常")
+        return pinned
     return refs
 
 
 def check_images():
     actual = set(read("ctr", "-n", "k8s.io", "images", "list", "-q").splitlines())
-    missing = image_refs() - actual
+    missing = (image_refs() | image_refs(digests=True)) - actual
     require(not missing, f"containerd 缺少 {sorted(missing)}")
-    print("containerd/k8s.io 已核对全部 12 个插件镜像")
+    print("containerd/k8s.io 已核对 12 个插件镜像标签和 3 个 Cilium 摘要引用")
+
+
+def import_cilium():
+    # The pinned v1 installer imports tags only. Kubelet resolves tag@digest
+    # by repo@digest, and ctr --digests alone uses an import-<date> repository.
+    for name, repo in CILIUM_REPOS.items():
+        run("ctr", "-n", "k8s.io", "images", "import", "--base-name", repo, "--digests",
+            BUNDLE / "images" / (name + ".tar"), stdout=sp.DEVNULL, timeout=300)
+    def cri_has(ref):
+        info = json.loads(read("crictl", "inspecti", ref, timeout=10))
+        return ref in (info["status"].get("repoDigests") or [])
+
+    for ref in sorted(image_refs(digests=True)):
+        wait_for(ref, lambda: cri_has(ref), 45)
+        print("CRI 已核对", ref, flush=True)
 
 
 def import_images():
     wait_for("containerd", lambda: shutil.which("ctr") and
              read("ctr", "-n", "k8s.io", "version", timeout=10, stderr=sp.DEVNULL), 900)
+    import_cilium()
     for name in IMAGES:
         run("ctr", "-n", "k8s.io", "images", "import", BUNDLE / "images" / (name + ".tar"),
             stdout=sp.DEVNULL, timeout=300)

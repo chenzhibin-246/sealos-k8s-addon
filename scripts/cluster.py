@@ -384,9 +384,10 @@ def install(ip, resume=False, check=False):
                 json.loads(marker.read_text()) == identity(ip), "未找到匹配的首节点安装任务")
     if not (STATE / "cluster.uid").exists():
         try:
-            run("bash", CHECK, "install-k8s", "--bundle-dir", BUNDLE, "--master-ip", ip,
-                "--ssh-key", KEY, "--ssh-user", "root", "--ssh-port", "22", "--ssh-auth", "key",
-                sealos_log=True)
+            with host.reserve_bootstrap_ports():
+                run("bash", CHECK, "install-k8s", "--bundle-dir", BUNDLE, "--master-ip", ip,
+                    "--ssh-key", KEY, "--ssh-user", "root", "--ssh-port", "22", "--ssh-auth", "key",
+                    sealos_log=True)
         finally:
             if CLUSTER.is_file() and not CLUSTER.is_symlink():
                 CLUSTER.chmod(0o600)
@@ -398,6 +399,7 @@ def install(ip, resume=False, check=False):
     k9s_tool.install()
     ensure_bootstrap()
     serving(nodes[ip])
+    host.import_cilium()
     run("bash", CHECK, "install-addons", "--bundle-dir", BUNDLE, "--kubeconfig", CONFIG)
     verify(ip, [ip])
     marker.unlink()
