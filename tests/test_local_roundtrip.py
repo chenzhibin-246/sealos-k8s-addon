@@ -2,11 +2,11 @@ import contextlib
 import hashlib
 import importlib.util
 import io
-import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import subprocess as sp
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -27,6 +27,38 @@ ARGS = ["--master-ip", "192.168.7.10", "--worker-ip", "192.168.7.20",
         "--expect-cluster-uid", "11000000-0000-0000-0000-000000000000",
         "--expect-node-uid", "22000000-0000-0000-0000-000000000000",
         "--test-nfs", "--isolate", "--sha256", SHA]
+
+
+class ReadRetries(unittest.TestCase):
+    def setUp(self):
+        saved = rt.c.API_RETRIES
+        self.addCleanup(setattr, rt.c, "API_RETRIES", saved)
+        self.timeout = sp.CalledProcessError(1, ["kubectl"], stderr=(
+            "Unable to connect to the server: net/http: request canceled while waiting for "
+            "connection (Client.Timeout exceeded while awaiting headers)"))
+
+    def test_healthy_response_required_after_transient_error(self):
+        with patch.object(rt.c, "read", side_effect=[self.timeout, '{"items": []}']) as read, \
+                patch.object(rt.c.time, "sleep") as wait:
+            self.assertEqual(rt.c.get("nodes"), {"items": []})
+            self.assertEqual(read.call_count, 2)
+            wait.assert_called_once_with(1)
+
+    def test_get_bounded_and_action_reported(self):
+        with patch.object(rt.c, "read", side_effect=self.timeout) as read, \
+                patch.object(rt.c.time, "sleep"), self.assertRaises(sp.CalledProcessError) as cm:
+            rt.c.kube("get", "--raw=/readyz")
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(cm.exception.api_operation, "get --raw=/readyz")
+        self.assertEqual(cm.exception.api_attempts, 4)
+
+    def test_no_replay_of_writes_and_auth_errors(self):
+        for action, error in [("delete", self.timeout), ("patch", self.timeout),
+                              ("get", sp.CalledProcessError(1, ["kubectl"], stderr="Forbidden"))]:
+            with patch.object(rt.c, "read", side_effect=error) as read, \
+                    self.assertRaises(sp.CalledProcessError):
+                rt.c.kube(action, "node", "node-1")
+            self.assertEqual(read.call_count, 1)
 
 
 class Offline(unittest.TestCase):

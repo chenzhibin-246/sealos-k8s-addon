@@ -18,6 +18,7 @@ import subprocess as sp
 import sys
 import tarfile
 import tempfile
+import time
 
 import access
 import host_probe
@@ -40,8 +41,36 @@ RELEASES = {"cilium": "1.19.4", "csi-driver-nfs": "4.13.6",
             "ingress-nginx": "4.15.1", "metrics-server": "3.13.1"}
 
 
+API_RETRIES = 0
+TRANSIENT_GET = re.compile(
+    r"client\.timeout exceeded|context deadline exceeded|i/o timeout|"
+    r"tls handshake timeout|connection reset by peer|timeout awaiting response headers",
+    re.I)
+
+
 def kube(*args, **kwargs):
-    return read("kubectl", "--kubeconfig", CONFIG, "--request-timeout=20s", *args, **kwargs)
+    """Retry transport failures only for read-only gets, never replay a mutation."""
+    global API_RETRIES
+    cmd = ("kubectl", "--kubeconfig", CONFIG, "--request-timeout=20s", *args)
+    if args[:1] != ("get",) or kwargs:
+        return read(*cmd, **kwargs)
+    # Record a bounded operation label rather than stderr, request credentials or payload.
+    label = " ".join(str(arg) for arg in args[:4]).split("?", 1)[0][:128]
+    for attempt in range(4):
+        try:
+            return read(*cmd, stderr=sp.PIPE, timeout=30)
+        except (sp.CalledProcessError, sp.TimeoutExpired) as exc:
+            transient = isinstance(exc, sp.TimeoutExpired) or TRANSIENT_GET.search(str(exc.stderr))
+            if not transient or attempt == 3:
+                exc.api_operation = label
+                exc.api_attempts = attempt + 1
+                print(f"kubectl {label} 失败，尝试 {attempt + 1} 次", file=sys.stderr, flush=True)
+                raise
+            API_RETRIES += 1
+            delay = 2 ** attempt
+            print(f"只读 API 查询暂时失败，{delay} 秒后重试 {attempt + 1}/3，kubectl {label}",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
 
 
 def get(*args):

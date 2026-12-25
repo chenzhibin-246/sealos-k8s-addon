@@ -89,6 +89,8 @@ class Report:
             stage.update(result="PASS", code=0)
         except BaseException as exc:
             error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            if getattr(exc, "api_operation", None):
+                error = f"{error} kubectl {exc.api_operation}，尝试 {exc.api_attempts} 次"
             stage.update(result="FAIL", code=getattr(exc, "returncode", 1), error=error[:200])
             raise
         finally:
@@ -441,7 +443,7 @@ class Workflow:
     def finish_offline(self):
         if not self.a.archive or not self.a.isolate:
             return
-        if self.report.data["stages"].get("health", {}).get("result") == "PASS":
+        if self.report.data["stages"].get("health"):
             for ip in self.guards:
                 self.guard(ip, "probe")
             self.report.data["details"]["隔离终检"] = now() + " 第 15 阶段后双机仍阻断公网"
@@ -480,6 +482,7 @@ class Workflow:
         else:
             self.report.data["result"] = "PASS"
         finally:
+            self.report.data["details"]["主进程只读 API 重试次数"] = c.API_RETRIES
             self.report.data["end"] = now()
             self.report.save()
             print("验收报告", self.root / "report.md", flush=True)
