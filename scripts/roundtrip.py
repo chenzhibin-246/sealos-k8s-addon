@@ -174,6 +174,7 @@ class Workflow:
         self.guards = []
         self.master, self.worker = a.master_ip, a.worker_ip
         self.pkg = self.root / "fixture.deb"
+        self.fixture_origin = "完整包内置"
 
     def command(self, name, argv, cwd=None):
         with (self.root / (name + ".log")).open("xb") as log:
@@ -257,7 +258,7 @@ class Workflow:
 
     @property
     def local_media(self):
-        return self.a.archive or getattr(self.a, "offline_dir", None)
+        return self.a.archive or getattr(self.a, "separate", False)
 
     def guard(self, ip, action):
         script = host.resource("egress-check.sh")
@@ -305,7 +306,7 @@ class Workflow:
         else:
             require(source.is_file(), "缺少 NFS 验收工具，需重新构建完整包或提供 --nfs-deb")
             copy_local(source, self.pkg, 2 * 1024 * 1024)
-            origin = "本地指定" if self.a.nfs_deb else "完整包内置"
+            origin = "本地指定" if self.a.nfs_deb else self.fixture_origin
         require(digest(self.pkg) == NFS_SHA, "NFS 验收工具摘要错误")
         print("NFS 验收工具", origin, NFS_SHA, flush=True)
         return {"NFS 验收工具": f"{origin} {NFS_DEB}，SHA256 {NFS_SHA}，仅临时解包",
@@ -527,6 +528,8 @@ def arguments(argv=None):
         require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid), "UID 格式错误")
     require(a.master_ip != a.worker_ip and a.expect_cluster_uid != a.expect_node_uid, "目标不能重复")
     if a.archive:
+        import official
+        official.require_full_name(a.archive)
         a.archive = Path(os.path.abspath(a.archive))
         require(re.fullmatch(r"[A-Za-z0-9._-]+\.tar", a.archive.name), "本地完整包文件名无效")
         a.version = "local-" + a.sha256[:12]

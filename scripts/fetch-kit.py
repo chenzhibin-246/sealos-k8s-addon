@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""联网下载 GitHub Release 并校验，默认下载完整包。此命令不会安装或重装集群。"""
+"""联网下载并校验 GitHub Release 附件。分包用 --asset 指定文件名，旧版默认下载完整包。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
@@ -14,7 +14,9 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
-from offline import digest, require
+import linux_packages
+import official
+from offline import SEALOS_NAME, digest, require
 
 REPO = "chenzhibin-246/sealos-k8s-addon"
 BASE = f"https://github.com/{REPO}/releases/download/"
@@ -142,10 +144,18 @@ def transfer(cache, version, name, expected, jobs):
     return size, [cache / str(i) for i in range(count)]
 
 
-def fetch(version, expected, overlay, jobs):
+def fetch(version, expected, overlay, jobs, asset=None):
     require(re.fullmatch(r"v\d+\.\d+\.\d+", version) and re.fullmatch("[0-9a-f]{64}", expected)
             and 1 <= jobs <= 64, "需要正式版本号、可信的 SHA256 值及 1 至 64 个线程")
-    name = "sealos-overlay-amd64.tar" if overlay else "sealos-kit-amd64.tar"
+    name = official.OVERLAY if overlay else official.FULL
+    if asset is not None:
+        require(not overlay and (asset in (official.COMPONENTS, linux_packages.ARCHIVE, "k8s.py")
+                or re.fullmatch(SEALOS_NAME, asset)
+                or re.fullmatch(r"kubernetes-v" + official.VERSION + r"\.tar", asset)),
+                "--asset 请使用 Release 上的独立安装文件名")
+        name = asset
+    elif tuple(map(int, version[1:].split("."))) >= (1, 8, 0):
+        raise RuntimeError("分包发布请用 download --asset 指定附件文件名。新机请备齐分包后使用 fresh --offline-dir")
     dest = Path(name)
     checksum = Path(name + ".sha256")
     require(not os.path.lexists(dest) and not os.path.lexists(checksum), "目标已存在，请使用空目录")
@@ -182,10 +192,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--overlay", action="store_true")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--overlay", action="store_true", help="旧版增量包")
+    source.add_argument("--asset", help="独立附件文件名，自动核对同名 .sha256")
     parser.add_argument("--jobs", type=int, default=8)
     args = parser.parse_args()
     try:
-        fetch(args.version, args.sha256, args.overlay, args.jobs)
+        fetch(args.version, args.sha256, args.overlay, args.jobs, args.asset)
     except (OSError, RuntimeError, ValueError, KeyError, HTTPException) as exc:
         parser.exit(1, f"下载失败 {exc if isinstance(exc, RuntimeError) else type(exc).__name__}\n")

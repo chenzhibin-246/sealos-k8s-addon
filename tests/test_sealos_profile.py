@@ -126,4 +126,4 @@ class SealosProfile(unittest.TestCase):
                       "--sealos-archive", self.archive, "--sealos-sha256", self.sha],
                      cwd=self.folder, text=True, capture_output=True)
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("必须构建完整包", run.stderr)
+        self.assertIn("增量包和组件包不包含基础 CLI", run.stderr)

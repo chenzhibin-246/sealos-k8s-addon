@@ -92,6 +92,26 @@ class Fresh(unittest.TestCase):
         self.assertEqual(self.state()["result"], "PASS")
         self.assertTrue(job.a.isolate)
 
+    def test_separate_archives_use_same_stages_and_do_not_download(self):
+        media = ["--sealos-tar", "/opt/sealos_5.1.1_linux_amd64.tar.gz",
+                 "--k8s-tar", "/opt/kubernetes.tar", "--addons-tar", "/opt/k8s-addons-amd64.tar"]
+        for check in (False, True):
+            order = fresh.STAGES[:5] + ["cleanup"] if check else fresh.STAGES
+            job = self.make_job(media + (["--check-only"] if check else []), order)
+            self.simulate(job)
+            with patch.object(fresh.official, "check_roles") as roles, \
+                    patch.object(fresh.linux_packages, "inspect") as packages:
+                job.run()
+            roles.assert_called_once_with(*job.a.archives)
+            self.assertEqual(packages.call_args.args[0], Path("/opt/linux-packages"))
+            self.assertEqual(list(self.state()["stages"]), order)
+            self.assertEqual(self.state()["result"], "PASS")
+            self.assertEqual(job.a.isolate, not check)
+            self.assertTrue(job.local_media)
+            job.fetch.assert_not_called()
+            if check:
+                job.install.assert_not_called()
+
     def test_guard_on_disconnected_lan_uses_no_public_endpoint(self):
         script = offline.resource("egress-check.sh")
         # Run the actual Bash branches with isolated command substitutes, never change nftables.
@@ -279,8 +299,11 @@ routes4=$3
                 patch.object(cluster, "transfer") as transfer:
             for check_only, action in [(True, "fresh-check"), (False, "fresh-repair")]:
                 job.a.check_only = check_only
-                job.command = Mock(side_effect=["ok", "RPM 签名已核对 17\nWorker 空机离线依赖检查通过"])
+                job.command = Mock(side_effect=["离线依赖待处理 DEB socat, rpcbind",
+                    "RPM 签名已核对 17\n离线依赖待处理 RPM socat.x86_64.rpm\nWorker 空机离线依赖检查通过"])
                 result = job.dependencies()
+                self.assertEqual(result["Master 待处理依赖"], "DEB socat, rpcbind")
+                self.assertEqual(result["Worker 待处理依赖"], "RPM socat.x86_64.rpm")
                 self.assertIn("17", result["Worker RPM"])
                 self.assertIn(action, job.command.call_args.args[1][-1])
                 self.assertEqual(transfer.call_args.args[4], ["sealos-k8s-offline/firmware"])

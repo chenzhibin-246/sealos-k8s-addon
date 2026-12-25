@@ -9,24 +9,42 @@ import subprocess as sp
 import tarfile
 import tempfile
 
+import linux_packages
 import offline as host
 from offline import digest, require
 
-ADDONS = "sealos-addons-amd64.tar"
+COMPONENTS = "k8s-addons-amd64.tar.gz"
+PLAIN_COMPONENTS = "k8s-addons-amd64.tar"
+SPLIT = (COMPONENTS, PLAIN_COMPONENTS)
+ADDONS = "sealos-addons-amd64.tar"  # v1.7.0, includes system packages
+OVERLAY = "sealos-overlay-amd64.tar"
 FULL = "sealos-kit-amd64.tar"
 BASE = "sealos-k8s-offline"
 LOCK = "official.lock"
 CHECKER = "check-single-node-host.sh"
+INSTALLER = "install-host-packages-offline.sh"
+OPTIONS = "--sealos-tar、--k8s-tar、--addons-tar"
 HEX = r"[a-f0-9]{64}"
 VERSION = r"(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})"
 IMAGE = r"(?:[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/)*labring/kubernetes:v(" + VERSION + ")"
 OCI_HELP = "请用 sealos save -o kubernetes.tar 导出单个 linux/amd64 的 labring/kubernetes（containerd）OCI 集群镜像"
-MEDIA_HELP = f"请补齐配套的 {ADDONS}，也可放入 v1.6.0 的 {FULL} 复用组件"
+MEDIA_HELP = f"请补齐 {COMPONENTS} 和 {linux_packages.ARCHIVE}，旧目录可用 {ADDONS} 或 {FULL}"
 
 
 def addons():
     return {name: sha for sha, name in
             (line.split("  ") for line in host.resource("addons.lock").splitlines())}
+
+
+def component_pins():
+    return {n: sha for n, sha in addons().items()
+            if n.startswith(BASE + "/offline-bundle/") or n == "tools/k9s_Linux_amd64.tar.gz"}
+
+
+def require_full_name(path):
+    require(path.name not in (*SPLIT, linux_packages.ARCHIVE, ADDONS, OVERLAY)
+            and not path.name.startswith(("kubernetes-", "kubernetes.", "sealos_")),
+            "--archive 只接收旧版完整包，分包首装请用 fresh 和 " + OPTIONS + " 或 --offline-dir")
 
 
 def compatibility(cli, ref):
@@ -85,7 +103,11 @@ def entries(tar):
 
 def cli_archive(path):
     with tarfile.open(path, "r:gz") as tar:
-        item = entries(tar).get("sealos")
+        items = entries(tar)
+        require(not any(n in ("index.json", "oci-layout") or n.startswith(("sealos-kit/", "blobs/"))
+                        or n.endswith((".tar", ".tar.gz", ".tgz", ".deb", ".rpm")) for n in items),
+                "--sealos-tar 混入了其他包，请使用独立的 Sealos 官方二进制归档")
+        item = items.get("sealos")
         require(item and item.isfile() and item.mode & 0o111 and not item.mode & 0o6000
                 and 64 <= item.size <= 512 * 1024**2, "归档缺少可执行的 sealos，请使用官方 Linux amd64 tar.gz")
         with tar.extractfile(item) as binary:
@@ -94,10 +116,18 @@ def cli_archive(path):
                     "Sealos CLI 架构不符，请更换 linux_amd64 安装包")
 
 
+def check_image_layout(items):
+    require({"index.json", "oci-layout"} <= items.keys() and all(
+        n in ("index.json", "oci-layout", "blobs", "blobs/sha256")
+        or re.fullmatch("blobs/sha256/" + HEX, n) for n in items),
+        "--k8s-tar 只允许一个独立的 Kubernetes OCI 镜像，不能传组件包或混合包。" + OCI_HELP)
+
+
 def image_archive(path):
     """Validate descriptors and payloads without extracting any layer to the filesystem."""
     with tarfile.open(path, "r:") as tar:
         items = entries(tar)
+        check_image_layout(items)
 
         def document(name):
             item = items.get(name)
@@ -162,7 +192,7 @@ def checksum(path, explicit=None, pinned_members=False):
                         "校验文件或上级目录可被他人改写，请移至 root 私有目录或独立指定两个 SHA256")
         return parts[0]
     require(explicit and re.fullmatch(HEX, explicit),
-            f"缺少 {sidecar.name}，请从可信渠道提供同名 .sha256 或指定对应的 --sealos-sha256 / --k8s-sha256")
+            f"缺少 {sidecar.name}，请从可信渠道提供对应 .sha256 或显式指定该文件的可信摘要")
     return explicit
 
 
@@ -182,27 +212,126 @@ def scan(root):
                 if name == "sealos-kit":
                     companions.append(p)
                     dirs.remove(name)
-            elif name in (ADDONS, FULL):
+            elif name in (*SPLIT, ADDONS, FULL):
                 companions.append(p)
-            else:
+            elif name != OVERLAY:
                 files.append(p)
 
     def only(candidates, hint):
-        require(len(candidates) == 1, f"发现 {len(candidates)} 个候选，{hint}")
+        require(len(candidates) == 1, f"发现 {len(candidates)} 个候选，{hint}，或直接指定 " + OPTIONS)
         return candidates[0]
 
     cli = only([p for p in files if p.name.startswith("sealos_") and p.name.endswith(".tar.gz")],
                "请仅保留一个 sealos_X.Y.Z_linux_amd64.tar.gz")
     image = only([p for p in files if p.suffix == ".tar"],
                  "请仅保留一个 Kubernetes 镜像 .tar，移走增量包和其他镜像")
-    companion = only(companions, MEDIA_HELP + "，仅保留一个来源")
+    companion = only([p for p in companions if p.name in SPLIT] or companions,
+                     MEDIA_HELP + "，仅保留一个来源")
     return cli, image, companion
+
+
+def check_components(items):
+    expected = {"sealos-kit/" + n for n in component_pins()}
+    require({n for n, item in items.items() if item.isfile()} == expected,
+            f"--addons-tar 必须是独立组件包 {COMPONENTS}，请移出 Sealos、Kubernetes 集群镜像、DEB 和 RPM，核对组件清单")
+
+
+def check_roles(cli, image, companion):
+    """Catch switched, mixed and duplicate inputs before making the initial SSH connection."""
+    seen = set()
+    for option, path, limit in (("--sealos-tar", cli, 512 * 1024**2),
+                                ("--k8s-tar", image, 2**31), ("--addons-tar", companion, 2**31)):
+        require(path.is_file() and path.resolve() == path and 0 < path.stat().st_size <= limit,
+                f"{option} 文件缺失、大小异常或含链接，请指定独立的本地文件 {path}")
+        stat = path.stat()
+        identity = stat.st_dev, stat.st_ino
+        require(identity not in seen, "三个归档不能是同一文件，请分别指定 " + OPTIONS)
+        seen.add(identity)
+    require(re.fullmatch(host.SEALOS_NAME, cli.name),
+            "--sealos-tar 请指定官方 sealos_X.Y.Z_linux_amd64.tar.gz")
+    try:
+        # Only inspect the magic here. Decompress the CLI after checking its trusted digest.
+        with cli.open("rb") as src:
+            require(src.read(3) == b"\x1f\x8b\x08", "--sealos-tar 请指定独立的 Sealos gzip 归档")
+        require(image.suffix == ".tar", "--k8s-tar 请指定未压缩的独立 .tar")
+        with tarfile.open(image, "r:") as tar:
+            check_image_layout(entries(tar))
+        if companion.name.endswith(".tar.gz"):
+            # Cheap role check. The full stream and its pins are checked in the integrity stage.
+            with tarfile.open(companion, "r:gz") as tar:
+                first = tar.next()
+                require(first and first.name in {"sealos-kit/" + n for n in component_pins()},
+                        "--addons-tar 请指定独立组件包 " + COMPONENTS)
+        else:
+            require(companion.suffix == ".tar", "--addons-tar 请指定 " + COMPONENTS)
+            with tarfile.open(companion, "r:") as tar:
+                check_components(entries(tar))
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise RuntimeError("离线包无法读取，请检查 " + OPTIONS + " 的顺序、格式和文件完整性") from exc
+
+
+def package_source(a, companion):
+    if a.packages_dir or a.packages_tar:
+        return a.packages_dir or a.packages_tar
+    if not (a.archives or companion.name in SPLIT):
+        require(not a.packages_sha256, "旧版配套包没有独立的 Linux 依赖归档，请移除 --packages-sha256")
+        return None
+    roots = {companion.parent, a.offline_dir or companion.parent}
+    candidates = [root / name for root in roots for name in (linux_packages.ARCHIVE, linux_packages.DIRECTORY)
+                  if os.path.lexists(root / name)]
+    require(len(candidates) <= 1, "有多份系统依赖，请用 --packages-tar 或 --packages-dir 只指定一份")
+    if candidates:
+        return candidates[0]
+    name = linux_packages.ARCHIVE if companion.name.endswith(".tar.gz") else linux_packages.DIRECTORY
+    return (a.offline_dir or companion.parent) / name
+
+
+def check_packages(source, explicit=None):
+    if source.name.endswith(".tar.gz"):
+        require(source.resolve() == source and source.is_file() and 0 < source.stat().st_size <= 128 * 1024**2,
+                "Linux 依赖包缺失、大小异常或路径含链接，" + linux_packages.HELP)
+        require(checksum(source, explicit, pinned_members=True) == digest(source),
+                "Linux 依赖包 SHA256 不符，" + linux_packages.HELP)
+    else:
+        require(not explicit, "--packages-sha256 只用于 Linux 依赖压缩包")
+        linux_packages.inspect(source, addons())
+
+
+def unpack_pinned(source, folder, prefix, pins, limit):
+    """Read each compressed member once. Only write paths from our embedded allowlist."""
+    pending = {prefix + "/" + n: n for n in pins}
+    with tarfile.open(source, "r|gz", bufsize=1024 * 1024) as tar:
+        for item in tar:
+            name = pending.pop(item.name, None)
+            require(name and item.isfile() and not item.issparse() and 0 < item.size <= limit,
+                    f"{source.name} 有多余、重复或异常条目，请检查组件与 Linux 依赖归档")
+            limit -= item.size
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(item) as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            require(digest(target) == pins[name], f"归档内文件 SHA256 不符 {name}，请恢复可信原包")
+    require(not pending, f"{source.name} 缺少必要文件，请恢复完整的原始压缩包")
+
+
+def stage_packages(source, kit, explicit=None):
+    pins = addons()
+    if not source.name.endswith(".tar.gz"):
+        require(not explicit, "--packages-sha256 只用于 Linux 依赖压缩包")
+        linux_packages.stage(source, kit, pins)
+        return
+    check_packages(source, explicit)
+    files = {path: pins[n] for path, n in linux_packages.layout(pins).items()}
+    files["SHA256SUMS"] = hashlib.sha256(linux_packages.checksums(pins).encode("ascii")).hexdigest()
+    with tempfile.TemporaryDirectory(dir=kit.parent) as tmp:
+        unpack_pinned(source, Path(tmp), linux_packages.DIRECTORY, files, 128 * 1024**2)
+        linux_packages.stage(Path(tmp), kit, pins)
 
 
 def stage_inputs(a, kit):
     """Copy once into the new private workspace, then validate exactly what will be used."""
     from roundtrip import copy_local
-    cli, image, companion = scan(a.offline_dir)
+    cli, image, companion = a.archives or scan(a.offline_dir)
     match = re.fullmatch(host.SEALOS_NAME, cli.name)
     require(match, "Sealos 文件名或平台不符，请使用 sealos_X.Y.Z_linux_amd64.tar.gz")
     cli_sha = checksum(cli, a.sealos_sha256)
@@ -225,9 +354,10 @@ def stage_inputs(a, kit):
     return {"cli": match[1], "cli_sha": cli_sha, "ref": ref, "image_sha": image_sha}, companion
 
 
-def extract_addons(source, kit):
+def extract_addons(source, kit, *, explicit=None, strict=False):
     """Use an allowlist of reviewed data. Never run a companion's entry or bundled checker."""
     if source.is_dir():
+        require(not strict and not explicit, "指定组件包时请提供独立的 " + COMPONENTS)
         from roundtrip import copy_local
         remaining = 2**31
         for name, expected in addons().items():
@@ -240,12 +370,20 @@ def extract_addons(source, kit):
             require(digest(target) == expected, f"组件 SHA256 错误 {name}，" + MEDIA_HELP)
         return
     require(source.is_file() and source.resolve() == source and source.stat().st_size <= 2**31, MEDIA_HELP)
-    if os.path.lexists(str(source) + ".sha256"):
-        require(digest(source) == checksum(source, pinned_members=True), "组件来源 SHA256 不符，" + MEDIA_HELP)
+    compressed = source.name.endswith(".tar.gz")
+    if compressed or explicit or os.path.lexists(str(source) + ".sha256"):
+        require(digest(source) == checksum(source, explicit, pinned_members=True), "组件来源 SHA256 不符，" + MEDIA_HELP)
+    if compressed:
+        require(strict, "请将配套组件压缩包与 Linux 依赖分开指定")
+        unpack_pinned(source, kit, "sealos-kit", component_pins(), 2**31)
+        return
     with tarfile.open(source, "r:") as tar:
         items = entries(tar)
+        if strict:
+            check_components(items)
         remaining = 2**31
-        for name, expected in addons().items():
+        pins = component_pins() if strict else addons()
+        for name, expected in pins.items():
             item = items.get("sealos-kit/" + name)
             require(item and item.isfile() and 0 < item.size <= remaining,
                     f"缺少有效的 {name}，" + MEDIA_HELP)
@@ -257,9 +395,14 @@ def extract_addons(source, kit):
             require(digest(target) == expected, f"组件 SHA256 错误 {name}，" + MEDIA_HELP)
 
 
-def stage_kit(kit, selection, companion):
-    extract_addons(companion, kit)
+def stage_kit(kit, selection, companion, *, explicit=None, packages_dir=None, packages_sha256=None):
+    split = packages_dir is not None or companion.name in SPLIT
+    extract_addons(companion, kit, explicit=explicit, strict=split)
     base = kit / BASE
+    if split:
+        default = linux_packages.ARCHIVE if companion.name.endswith(".tar.gz") else linux_packages.DIRECTORY
+        stage_packages(packages_dir or companion.parent / default, kit, packages_sha256)
+        (base / INSTALLER).write_bytes(host.resource(INSTALLER).encode())
     (base / CHECKER).write_bytes(host.resource(CHECKER).encode())
     (base / "SHA256SUMS").write_text(manifest(selection), encoding="ascii")
     lock = kit / LOCK
