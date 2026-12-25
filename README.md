@@ -1,13 +1,15 @@
 # sealos-k8s-addon
 
+[v1.8.0 离线文件下载和 SHA256 清单](releases/v1.8.0/README.md) · [分包首装示例](#使用官方包自选版本)
+
 **客户只需操作一个文件 `k8s.py`，在首台 Master 上运行。** 不用登录 Worker 执行脚本。运行 `python3 k8s.py` 只会显示用法。按场景选一行即可，无需按表中顺序操作。
 
 | 现在要做什么 | 使用的命令 | 需要哪些文件 |
 | --- | --- | --- |
 | 先判断一台新主机能否安装 | `check` | 单文件即可。放在完整包中还能检查制品和模拟安装系统依赖 |
-| 只检查两台新机 | `fresh --check-only` | 入口和 Worker 登录信息。带上完整包可检查制品和系统依赖 |
-| 两台新机用完整包安装 | [`fresh --archive`](#双节点新机一键离线首装) | 同一次构建的入口、完整包、校验文件及可信 SHA256 |
-| 自选 Sealos 和 Kubernetes 版本 | [`fresh --offline-dir`](#使用官方包自选版本) | 单文件入口、官方 CLI、ClusterImage、可信摘要和一份可复用的配套组件。无需重新构建 |
+| 只检查两台新机 | `fresh --check-only` | 入口和 Worker 登录信息。带齐分包可检查制品和两端系统依赖 |
+| 两台新机离线首装 | [`fresh --sealos-tar … --k8s-tar … --addons-tar … --packages-tar …`](#使用官方包自选版本) | 四个独立归档和配套校验文件。可用 `--offline-dir` 自动识别 |
+| 使用旧版完整包安装 | [`fresh --archive`](#双节点新机一键离线首装) | 同一次构建的入口、完整包、校验文件及可信 SHA256 |
 | 检查已有 Master 和 Worker | `check --worker-ip <Worker私网IP>` | 单文件，已配置本项目的部署密钥和主机信任 |
 | 只安装首台 Master | `install` | 完整包，自动检查，通过后才安装 |
 | 查看集群状态 | `verify` | 完整包。加 `--k9s-ui` 核对实际 K9s 只读界面 |
@@ -43,45 +45,69 @@ python3 k8s.py check --master-ip 192.168.7.10 --worker-ip 192.168.7.20
 
 ## 使用官方包自选版本
 
-在 **Ubuntu 22.04 x86_64 Master** 上执行一次 `fresh --offline-dir`。Worker 可用 Ubuntu 22.04 或 Rocky Linux 9.0 x86_64。两台都应是专用空机。与[完整包首装](#双节点新机一键离线首装)使用相同的 SSH 身份核验、出口隔离、Rocky 公钥检查、15 阶段验收及报告。更换版本时只需替换要变更的归档和对应校验文件。
+在 **Ubuntu 22.04 x86_64 Master** 上运行一次 `fresh`。Worker 可用 Ubuntu 22.04 或 Rocky Linux 9.0 x86_64。两台都应是专用空机。脚本先检查两机和安装介质，再安装并验收，保留原有的 SSH 身份核验、出口隔离、Rocky 公钥检查和 15 阶段报告。更换 Sealos 或 Kubernetes 版本只需替换对应的官方归档及校验文件，无需重新打包。
 
-例如在 Master 上准备以下目录。示例版本可替换，`kubernetes.tar` 无需按版本重命名。
+将下列文件复制到 Master。**保留四个独立归档和同名校验文件，无需手工解压。只有 Kubernetes 集群镜像保留原始 .tar。**
 
 ```text
-/opt/kit/k8s.py
 /opt/offline/
+  k8s.py
+  k8s.py.sha256
   sealos_5.1.1_linux_amd64.tar.gz
   sealos_5.1.1_linux_amd64.tar.gz.sha256
-  kubernetes.tar
-  kubernetes.tar.sha256
-  sealos-addons-amd64.tar
-  sealos-addons-amd64.tar.sha256
+  kubernetes-v1.33.6.tar
+  kubernetes-v1.33.6.tar.sha256
+  k8s-addons-amd64.tar.gz
+  k8s-addons-amd64.tar.gz.sha256
+  linux-packages-amd64.tar.gz
+  linux-packages-amd64.tar.gz.sha256
+
+Linux 依赖包内部结构
+  linux-packages/
+    SHA256SUMS
+    deb/*.deb                   Ubuntu 22.04 的 6 个主机依赖
+    deb/nfs-check/*.deb         1 个 NFS 验收工具，仅临时解包
+    rpm/*.rpm                   Rocky Linux 9.0 的 17 个主机依赖
 ```
 
 1. 从 [Sealos 官方发布页](https://github.com/labring/sealos/releases) 选择 Linux amd64 CLI。保留原始 `sealos_X.Y.Z_linux_amd64.tar.gz` 文件名。安装器会核对 ELF 架构及包内程序返回的 `SealosVersion.gitVersion`。
 2. 按 [Sealos 离线安装说明](https://sealos.cn/docs/advanced/k8s/getting-started/deploy-kubernetes) 获取单个带版本标签的 `labring/kubernetes:vX.Y.Z` 集群镜像。如果已有对应的 OCI tar，直接复制。只有镜像引用时可在联网 Linux 备料机用 `sealos pull "$IMAGE"` 和 `sealos save -o kubernetes.tar "$IMAGE"` 导出。镜像需为 linux/amd64、containerd、Sealos v1beta1 rootfs，使用 `sealos.hub:5000`。脚本读取 OCI 索引、配置及内部版本，并校验所有镜像层。
-3. **配套组件任选一个来源**。可用交付的 `sealos-addons-amd64.tar`，也可直接放入 [v1.6.0 完整包](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.6.0) 的 `sealos-kit-amd64.tar` 或解压后的 `sealos-kit/` 子目录。只读取入口内置清单指定的 44 个文件，包括 Helm、四组插件及镜像、K9s、NFS 工具、Ubuntu 和 Rocky 依赖。旧入口、旧 CLI 和旧 Kubernetes 镜像不会被选中。仅有两个官方归档或增量包时，缺少完整验收所需的依赖，脚本会提示如何补齐。
-4. 从可信渠道核实入口、CLI 和镜像来源。对自行导出的镜像，在可信备料机传输前保存 `sha256sum kubernetes.tar > kubernetes.tar.sha256`。同名校验文件可写单行小写摘要或 `sha256sum` 标准输出。文件与目录须由 root 控制。也可在命令中直接指定 `--sealos-sha256` 和 `--k8s-sha256`。两种方式同时提供时必须一致。配套归档若附带同名校验文件也会核对，内部文件始终逐项按内置摘要校验。
+3. `k8s-addons-amd64.tar.gz` 只包含 Helm、Cilium、Ingress NGINX、Metrics Server、NFS CSI 的 Chart、配置、配套镜像和 K9s，共 15 个文件。`--addons-tar` 不接受旧完整包、增量包或带 DEB/RPM 的归档。
+4. 单独提供 `linux-packages-amd64.tar.gz`，其中按 `deb/`、`rpm/` 分目录存放，包含 24 个包及 `SHA256SUMS`。脚本先核对文件位置、包头和内置 SHA256，再按目标主机的发行版、版本和架构选包。Ubuntu 用 `dpkg-deb` 和离线 APT 模拟，Rocky 用 `rpm`、`rpmkeys` 和离线 DNF 模拟。报告分别列出 Master 和 Worker 待处理的依赖。目录中的数量是备料数，具体安装项由两台主机的现状决定。
+5. 从可信渠道核实入口、CLI、镜像和组件来源。对自行导出的镜像，在可信备料机传输前保存 `sha256sum kubernetes.tar > kubernetes.tar.sha256`。同名校验文件可写单行小写摘要或 `sha256sum` 标准输出。文件与目录须由 root 控制。也可分别指定 `--sealos-sha256`、`--k8s-sha256`、`--addons-sha256`、`--packages-sha256`。两种方式同时提供时必须一致。组件内部文件和系统包始终逐项按内置摘要校验。
 
 使用已验证的 Worker Ed25519 指纹设置 `WORKER_FINGERPRINT`，在 Master 准备 root 私有的初始登录密钥。IP 换成实际私网地址。加上 `--check-only` 可只运行前五阶段和清理，不安装、不导入公钥。
 
 ```bash
-python3 -I -B /opt/kit/k8s.py fresh --offline-dir /opt/offline \
+cd /opt/offline &&
+sha256sum -c k8s.py.sha256 &&
+python3 -I -B k8s.py fresh \
+  --sealos-tar sealos_5.1.1_linux_amd64.tar.gz \
+  --k8s-tar kubernetes-v1.33.6.tar \
+  --addons-tar k8s-addons-amd64.tar.gz \
+  --packages-tar linux-packages-amd64.tar.gz \
   --master-ip 192.168.7.10 --worker-ip 192.168.7.20 \
   --bootstrap-key /root/.ssh/worker-initial --host-fingerprint "$WORKER_FINGERPRINT"
 ```
+
+`--sealos-tar`、`--k8s-tar`、`--addons-tar` 同时使用，文件可以来自不同目录。脚本会自动识别组件包旁的 Linux 依赖压缩包。也可用 `--packages-tar` 单独指定，已解压时改用 `--packages-dir linux-packages`。如果目录和压缩包并存，必须明确指定其一。明确指定时不会扫描其他 tar。传错类型、三个参数重复指向同一文件、混入未列出的组件或缺少系统包时会停止并写出修复提示。
+
+**自动选择**时，将上面四个介质参数换成 `--offline-dir /opt/offline`。目录内保留一个 CLI 和一个 Kubernetes OCI tar，集群镜像也可以叫 `kubernetes.tar`。优先使用 `k8s-addons-amd64.tar.gz`，跳过 `sealos-overlay-amd64.tar`。旧目录可继续从 `sealos-addons-amd64.tar`、`sealos-kit-amd64.tar` 或 `sealos-kit/` 中择一读取锁定的配套文件。只有完整包时请使用该版本配套的入口与 `--archive`。
 
 **兼容范围**按当前组件组合筛选。Sealos 5.x 稳定版至少 5.1.0，Kubernetes 稳定版 1.32–1.35。参考 [Sealos 兼容表](https://sealos.cn/docs/advanced/k8s/getting-started/deploy-kubernetes)、[Cilium 1.19.4](https://github.com/cilium/cilium/blob/v1.19.4/Documentation/network/kubernetes/compatibility.rst)、[Ingress NGINX](https://github.com/kubernetes/ingress-nginx#supported-versions-table) 和 [Metrics Server](https://github.com/kubernetes-sigs/metrics-server#compatibility-matrix)。脚本还会按目标版本渲染四个实际 Chart。[Kubernetes 1.35](https://kubernetes.io/blog/2025/12/17/kubernetes-v1-35-release/) 要求两机均启用统一 cgroup v2。范围检查通过后仍需以本次运行的验收结果为准。
 
 | 遇到的错误 | 处理步骤 |
 | --- | --- |
-| 缺少归档或发现多个候选 | 离线目录会递归扫描。移走旧归档和增量包，只保留一套 CLI、集群镜像和组件来源 |
+| 缺少归档或发现多个候选 | 用四个独立的归档参数指定所需文件，或整理目录后再扫描 |
+| 系统包缺失、位置错误或摘要不符 | 恢复 `linux-packages-amd64.tar.gz` 和配套校验文件，执行 `sha256sum -c linux-packages-amd64.tar.gz.sha256`。不要混放 DEB、RPM 或自行更新清单 |
 | 摘要、架构或版本冲突 | 回到可信来源核对原始包、标签和校验文件，重新复制。请勿按报错文件重新生成摘要来绕过校验 |
 | 主机或依赖不满足 | 查看 `hosts.log`、`master-check.log` 和 `worker-dependencies.log`。按处理建议补齐模块、磁盘、权限或匹配的离线依赖，重新预检 |
 
 目录模式仅读取 Master 本地文件，全程不回退到网络下载。任务目录内保留 `report.md`、`state.json`、`manifest.json` 和用于后续验收、扩容的 `sealos-kit/`。请保护该私有目录和其中的 `official.lock`。验收核对实际 API Server、双机 kubelet、containerd 与 CRI，并执行 K9s 只读视图和 NFS 跨节点读写测试。此入口用于首装，不会覆盖已部署集群。原始镜像之外的集群暂不支持用现有固定摘要的清理工具执行 `remove-worker`、`reset` 或 `reinstall`。
 
 ## 双节点新机一键离线首装
+
+本节使用旧版配套完整包。v1.8.0 请使用上面的[分包首装命令](#使用官方包自选版本)。
 
 适用于两台专用空机。在 Ubuntu 22.04 x86_64 Master 上用 root 运行一次。Worker 支持同版 Ubuntu 或 Rocky Linux 9.0 x86_64。两机要有独立的主机名、私网地址和 machine-id，互通 SSH，满足下文的主机和内网端口要求。每台 `/var/lib` 至少留 10 GiB，Master 任务目录另需 5 GiB，Worker 的 `/var/tmp` 还要能暂存离线制品。若已有集群、运行时、部署密钥或未完成任务，请先核对现状。`fresh` 不会调用 `remove-worker`、`reset` 或 `reinstall`。
 
@@ -125,10 +151,10 @@ test ! -e /opt/sealos-kit &&
 
 ### 联网下载
 
-纯离线目标机无需执行本节。联网机只需保存独立的 `k8s.py`，从可信渠道核实版本和附件 SHA256 后在空目录中执行。请事先设置 `VERSION` 和 `SHA256`，增量包可追加 `--overlay` 并使用增量包摘要。
+纯离线目标机无需执行本节。联网备料机可直接下载[五个文件及其同名校验文件](releases/v1.8.0/README.md)，也可用已核实的 `k8s.py` 逐个下载分包。将 `SHA256` 设为可信来源提供的该文件摘要。旧版完整包省略 `--asset`，旧版增量包使用 `--overlay`。
 
 ```bash
-python3 k8s.py download --version "$VERSION" --sha256 "$SHA256" --jobs 8
+python3 k8s.py download --version v1.8.0 --asset k8s-addons-amd64.tar.gz --sha256 "$SHA256" --jobs 8
 ```
 
 下载器优先使用 GitHub Release 直链，连接超时或 HTTP 错误时在直链和官方 API 间有限重试。API 路径核对版本、发布状态、附件来源和可用的摘要。所有路径检查发布校验文件、HTTPS 分段范围和合并后的完整摘要。校验冲突直接停止。单独使用下载器时，网络中断后在原目录重跑相同命令可续传。保留两倍归档大小的空间。目标主机离线安装不调用下载器。
@@ -193,7 +219,7 @@ k9s --kubeconfig /etc/kubernetes/admin.conf --readonly -c nodes
 
 ### 混合系统和首次 SSH 授权
 
-使用含两套依赖的完整包。脚本逐台核对目标机 `ID`、`VERSION_ID` 和架构，再传输对应目录及固定摘要的镜像。Ubuntu 22.04 使用 DEB，Rocky 9.0 使用 RPM。版本或架构无对应包时停止。已建立 SSH 信任的节点直接执行下一节命令。
+使用首装任务保留的 `sealos-kit/` 工作目录或含两套依赖的旧完整包。脚本逐台核对目标机 `ID`、`VERSION_ID` 和架构，再传输对应目录及固定摘要的镜像。Ubuntu 22.04 使用 DEB，Rocky 9.0 使用 RPM。版本或架构无对应包时停止。已建立 SSH 信任的节点直接执行下一节命令。
 
 如果新主机还没有部署公钥，可在首次加入时提供 Master 本机已有的初始登录密钥路径和经云控制台独立核对的主机指纹。下例中指纹须替换为在新机控制台执行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 得到的完整 SHA256 指纹。初始密钥必须属于 root 且其他用户无访问权限。这两个参数只用于单台新机，不能与 `--plan` 同用。
 
@@ -351,7 +377,7 @@ python3 -B -u k8s.py roundtrip \
 
 ## 增量包复用原有镜像
 
-完整包默认输出 `sealos-kit-amd64.tar` 及 `.sha256`。增量包包含运行脚本、README、K9s 官方归档和系统依赖，在已有原包的主机上这样接入。确保 `/opt/sealos-kit` 尚不存在。
+新版增量包包含单文件入口、README 和 K9s 官方归档，Linux 依赖单独交付。首装使用[分包方式](#使用官方包自选版本)。以下仅用于复用原有镜像进行验证，确保 `/opt/sealos-kit` 尚不存在。
 
 ```bash
 test ! -e /opt/sealos-kit &&

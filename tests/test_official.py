@@ -1,7 +1,9 @@
 """Vendor media tests run without root, network, Linux executables or a live cluster."""
 import hashlib
+import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -15,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import acceptance
 import cluster
 import fresh
+import linux_packages as linux
 import official
 import offline as host
 import roundtrip as rt
@@ -53,6 +56,120 @@ def oci(path, ref=REF, version="v1.34.1", arch="amd64", kind="rootfs", corrupt=F
     archive(path, files)
 
 
+def example_pins(kit):
+    """Small payloads with real ar / rpm signatures. Target package managers check the full format."""
+    deb = b"!<arch>\ndebian-binary   " + b" " * 42 + b"\x60\n2.0\n"
+    rpm = b"\xed\xab\xee\xdb" + bytes(84)
+    pins = {}
+
+    def add(name, data):
+        path = kit / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        pins[name] = host.digest(path)
+
+    add(linux.NFS, deb + b"nfs")
+    add("tools/k9s_Linux_amd64.tar.gz", b"tools")
+    add(official.BASE + "/" + official.INSTALLER, host.resource(official.INSTALLER).encode())
+    for kind, (folder, identity) in linux.PROFILES.items():
+        add(folder + "/HOST-OS.txt", identity.encode())
+        name, data = ("x_1_amd64.deb", deb) if kind == "deb" else ("x-1.noarch.rpm", rpm)
+        add(folder + "/packages/" + name, data)
+        sums = "".join(pins[folder + "/" + n] + "  " + n + "\n" for n in ["HOST-OS.txt", "packages/" + name])
+        add(folder + "/SHA256SUMS", sums.encode())
+    return pins
+
+
+class LinuxPackages(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        kit = self.root / "source"
+        self.pins = example_pins(kit)
+        self.folder = self.root / linux.DIRECTORY
+        linux.export(kit, self.folder, self.pins)
+
+    def test_real_lock_partition_is_complete_and_disjoint(self):
+        pins = official.addons()
+        paths = linux.layout(pins)
+        self.assertEqual(sum(n.startswith("rpm/") for n in paths), 17)
+        self.assertEqual(sum(n.startswith("deb/") for n in paths), 7)
+        self.assertEqual(paths["deb/nfs-check/" + host.NFS_DEB], linux.NFS)
+        components = official.component_pins()
+        self.assertEqual(len(components), 15)
+        self.assertFalse(set(paths.values()) & set(components))
+        helper = official.BASE + "/" + official.INSTALLER
+        self.assertEqual(pins[helper], host.digest(ROOT / "scripts" / official.INSTALLER))
+        metadata = {d + "/" + n for d, _ in linux.PROFILES.values() for n in ("HOST-OS.txt", "SHA256SUMS")}
+        self.assertEqual(set(pins), set(paths.values()) | set(components) | {helper} | metadata)
+
+    def test_compressed_packages_reject_wrong_digest_and_contamination(self):
+        path = self.root / linux.ARCHIVE
+        for extra in ("../x", "linux-packages/rpm/extra.rpm", "linux-packages/deb/extra.deb",
+                      "linux-packages/SHA256SUMS"):
+            entries = [("linux-packages/" + str(p.relative_to(self.folder)), p.read_bytes())
+                       for p in self.folder.rglob("*") if p.is_file()]
+            archive(path, entries + [(extra, b"x")], "w:gz")
+            with self.assertRaisesRegex(RuntimeError, "SHA256"):
+                official.check_packages(path, "0" * 64)
+            with patch.object(official, "addons", return_value=self.pins), \
+                    self.assertRaisesRegex(RuntimeError, "多余"):
+                official.stage_packages(path, self.root / "kit", host.digest(path))
+        self.assertFalse((self.root / "x").exists())
+
+    def test_compressed_components_require_digest_and_exact_members(self):
+        path = self.root / official.COMPONENTS
+        files = [("sealos-kit/tools/k9s_Linux_amd64.tar.gz", b"tools")]
+        archive(path, files, "w:gz")
+        with self.assertRaisesRegex(RuntimeError, "sha256"):
+            official.extract_addons(path, self.root / "kit", strict=True)
+        with self.assertRaisesRegex(RuntimeError, "SHA256"):
+            official.extract_addons(path, self.root / "kit", strict=True, explicit="1" * 64)
+        with self.assertRaisesRegex(RuntimeError, "归档内文件 SHA256"):
+            official.extract_addons(path, self.root / "kit", strict=True, explicit=host.digest(path))
+        archive(path, [], "w:gz")
+        with self.assertRaisesRegex(RuntimeError, "缺少必要"):
+            official.extract_addons(path, self.root / "empty", strict=True, explicit=host.digest(path))
+
+    def test_missing_or_misplaced_package_and_links(self):
+        rpm = self.folder / "rpm/x-1.noarch.rpm"
+        misplaced = self.folder / "deb" / rpm.name
+        rpm.rename(misplaced)
+        with self.assertRaisesRegex(RuntimeError, "放错目录"):
+            linux.inspect(self.folder, self.pins)
+        misplaced.unlink()
+        with self.assertRaisesRegex(RuntimeError, "缺少.*noarch.rpm"):
+            linux.inspect(self.folder, self.pins)
+        rpm.symlink_to(self.folder / "SHA256SUMS")
+        with self.assertRaisesRegex(RuntimeError, "链接"):
+            linux.inspect(self.folder, self.pins)
+        with self.assertRaisesRegex(RuntimeError, "--packages-dir"):
+            linux.inspect(self.root / "missing", self.pins)
+
+    def test_wrong_format_pin_and_modified_manifest_rejected(self):
+        deb, rpm = self.folder / "deb/x_1_amd64.deb", self.folder / "rpm/x-1.noarch.rpm"
+        deb_data, rpm_data = deb.read_bytes(), rpm.read_bytes()
+        for path, wrong, message in ((rpm, deb_data, "RPM 格式"), (deb, rpm_data, "DEB 格式"),
+                                     (deb, deb_data + b"corrupt", "SHA256")):
+            original = path.read_bytes()
+            path.write_bytes(wrong)
+            with self.assertRaisesRegex(RuntimeError, message):
+                linux.stage(self.folder, self.root / message, self.pins)
+            path.write_bytes(original)
+        (self.folder / "SHA256SUMS").write_text("untrusted")
+        with self.assertRaisesRegex(RuntimeError, "SHA256SUMS"):
+            linux.inspect(self.folder, self.pins)
+
+    def test_deb_plan_reports_only_pending_packages_without_downloading(self):
+        with patch.object(host, "read", return_value="Inst socat (1.7.4 local)\nConf socat (1.7.4 local)") as read, \
+                patch("builtins.print") as display:
+            host.deb_preview([Path("socat.deb"), Path("rpcbind.deb")])
+        self.assertIn("-s", read.call_args.args)
+        self.assertIn("--no-download", read.call_args.args)
+        display.assert_called_with("离线依赖待处理 DEB", "socat", flush=True)
+
+
 class Official(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -71,6 +188,137 @@ class Official(unittest.TestCase):
         self.a = fresh.arguments(self.flags + ["--sealos-sha256", host.digest(self.cli),
                                                "--k8s-sha256", host.digest(self.image)])
         self.job = fresh.Fresh(self.a, rt.Report(self.root, self.a, fresh.STAGES))
+
+    def separate_args(self, *extra):
+        return fresh.arguments(ARGS + ["--sealos-tar", str(self.cli), "--k8s-tar", str(self.image),
+            "--addons-tar", str(self.media / official.COMPONENTS), "--sealos-sha256", host.digest(self.cli),
+            "--k8s-sha256", host.digest(self.image), *extra])
+
+    def test_separate_inputs_are_complete_and_exclusive(self):
+        for flags in (["--sealos-tar", "cli"], ["--k8s-tar", "image", "--addons-tar", "addons"],
+                      ["--packages-dir", "/deps", "--check-only"],
+                      ["--archive", official.COMPONENTS, "--sha256", "0"*64],
+                      ["--archive", self.image.name, "--sha256", "0"*64]):
+            with self.subTest(flags=flags), self.assertRaises(RuntimeError):
+                fresh.arguments(ARGS + flags)
+        for flags in (["--offline-dir", "/other"], ["--version", "v1.7.0"], ["--archive", "old.tar"],
+                      ["--source-on-worker"], ["--sha256", "1"*64], ["--addons-sha256", "bad"],
+                      ["--addons-tar", str(self.image)]):
+            with self.subTest(flags=flags), self.assertRaises(RuntimeError):
+                self.separate_args(*flags)
+
+    def test_explicit_paths_skip_scan_and_take_package_override(self):
+        a = self.separate_args("--packages-dir", str(self.root / "linux"))
+        (self.media / "another.tar").touch()
+        with patch.object(official, "scan", side_effect=AssertionError("unexpected directory scan")):
+            selection, companion = official.stage_inputs(a, self.job.kit)
+        self.assertEqual(selection["ref"], REF)
+        self.assertEqual(companion, a.archives[2])
+        self.assertEqual(official.package_source(a, companion), self.root / "linux")
+
+    def test_scan_separates_known_archives_and_finds_linux_at_root(self):
+        folder = self.media / "sub"
+        component = folder / official.COMPONENTS
+        for name in (official.OVERLAY, official.FULL, official.COMPONENTS):
+            (folder / name).touch()
+        self.assertEqual(official.scan(self.media), (self.cli, self.image, component))
+        self.assertEqual(official.package_source(self.a, component), self.media / linux.ARCHIVE)
+        (self.media / linux.ARCHIVE).touch()
+        (self.media / linux.DIRECTORY).mkdir()
+        with self.assertRaisesRegex(RuntimeError, "多份系统依赖"):
+            official.package_source(self.a, component)
+        (self.media / official.COMPONENTS).touch()
+        with self.assertRaisesRegex(RuntimeError, "2 个候选.*--addons-tar"):
+            official.scan(self.media)
+
+    def test_wrong_roles_rejected_before_ssh_or_guard(self):
+        a = self.separate_args()
+        a.archives = self.cli, self.addons, self.image
+        job = fresh.Fresh(a, rt.Report(self.root, a, fresh.STAGES))
+        with patch.object(job, "connect") as connect, patch.object(job, "guard") as guard, \
+                self.assertRaisesRegex(RuntimeError, "--k8s-tar"):
+            job.begin()
+        connect.assert_not_called()
+        guard.assert_not_called()
+
+    def test_duplicate_inodes_symlink_and_legacy_addons_rejected(self):
+        component = self.media / official.COMPONENTS
+        os.link(self.image, component)
+        with self.assertRaisesRegex(RuntimeError, "同一文件"):
+            official.check_roles(self.cli, self.image, component)
+        component.unlink()
+        component.symlink_to(self.addons)
+        with self.assertRaisesRegex(RuntimeError, "链接"):
+            official.check_roles(self.cli, self.image, component)
+        with self.assertRaisesRegex(RuntimeError, "--addons-tar"):
+            official.check_roles(self.cli, self.image, self.addons)
+
+    def test_mixed_payloads_fail_even_if_renamed(self):
+        with tarfile.open(self.image, "a") as tar:
+            tar.addfile(tarfile.TarInfo("sealos"))
+        with self.assertRaisesRegex(RuntimeError, "--k8s-tar"):
+            official.image_archive(self.image)
+        archive(self.cli, [("sealos", b"binary"), ("kubernetes.tar", b"oci")], "w:gz")
+        with self.assertRaisesRegex(RuntimeError, "--sealos-tar"):
+            official.cli_archive(self.cli)
+        with patch.object(official, "component_pins", return_value={"part": "0"*64}):
+            for extra in ("pkg.deb", "pkg.rpm", "sealos", "kubernetes.tar"):
+                archive(self.addons, [("sealos-kit/part", b"part"), ("sealos-kit/"+extra, b"extra")])
+                with self.assertRaisesRegex(RuntimeError, "--addons-tar"):
+                    official.extract_addons(self.addons, self.job.kit, strict=True)
+
+    def test_addons_digest_rejected_before_extraction(self):
+        with self.assertRaisesRegex(RuntimeError, "SHA256"):
+            official.extract_addons(self.addons, self.job.kit, strict=True, explicit="0"*64)
+        self.assertFalse(self.job.kit.exists())
+
+    def test_builder_and_singlefile_roundtrip_separate_media(self):
+        spec = importlib.util.spec_from_file_location("build_kit", ROOT / "scripts/build-kit.py")
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        kit, delivery = self.root / "build/sealos-kit", self.root / "delivery"
+        data = example_pins(kit)
+        base = kit / official.BASE
+        cli_name = "offline-bundle/bin/" + self.cli.name
+        (base / cli_name).parent.mkdir(parents=True)
+        (base / cli_name).write_bytes(self.cli.read_bytes())
+        (base / "SHA256SUMS").write_text(host.digest(self.cli) + "  " + cli_name + "\n")
+        image = base / "offline-bundle/images/kubernetes-v1.34.1.tar"
+        image.parent.mkdir()
+        image.write_bytes(self.image.read_bytes())
+        (kit / "k8s.py").write_bytes((ROOT / "k8s.py").read_bytes())
+        with patch.object(official, "addons", return_value=data), patch.object(host, "ENTRY", ROOT / "k8s.py"):
+            builder.export_media(kit, delivery)
+            cli, cluster_image, component = official.scan(delivery)
+            self.assertEqual({p.name for p in delivery.iterdir() if p.is_file() and not p.name.endswith(".sha256")},
+                             {"k8s.py", self.cli.name, image.name, official.COMPONENTS, linux.ARCHIVE})
+            deps = delivery / linux.ARCHIVE
+            with tarfile.open(deps, "r:gz") as tar:
+                self.assertEqual(set(tar.getnames()),
+                                 {"linux-packages/" + n for n in [*linux.layout(data), "SHA256SUMS"]})
+            for path in (cli, cluster_image, component, delivery / "k8s.py", deps):
+                self.assertEqual(official.checksum(path, host.digest(path)), host.digest(path))
+            with tarfile.open(component, "r:gz") as tar:
+                self.assertEqual(tar.getnames(), ["sealos-kit/tools/k9s_Linux_amd64.tar.gz"])
+            a = fresh.arguments(ARGS + ["--sealos-tar", str(cli), "--k8s-tar", str(cluster_image),
+                "--addons-tar", str(component), "--sealos-sha256", host.digest(cli),
+                "--k8s-sha256", host.digest(cluster_image), "--addons-sha256", host.digest(component),
+                "--packages-tar", str(deps), "--packages-sha256", host.digest(deps)])
+            official.check_roles(*a.archives)
+            self.assertEqual(official.package_source(a, component), deps)
+            auto = fresh.arguments(ARGS + ["--offline-dir", str(delivery)])
+            self.assertEqual(official.package_source(auto, component), deps)
+            settings, source = official.stage_inputs(a, self.job.kit)
+            files = official.stage_kit(self.job.kit, settings, source, explicit=a.addons_sha256,
+                                       packages_dir=official.package_source(a, source), packages_sha256=a.packages_sha256)
+            for name, sha in data.items():
+                self.assertEqual(files[name], sha)
+            for kind, (folder, identity) in linux.PROFILES.items():
+                root, names = fresh.profiles.select(self.job.kit, identity)
+                self.assertEqual(root / "host-packages", self.job.kit / folder)
+                self.assertEqual([n for n in names if n.endswith("." + kind)],
+                                 ["host-packages/packages/" + ("x_1_amd64.deb" if kind == "deb" else "x-1.noarch.rpm")])
+                self.assertNotIn(linux.NFS, names)
 
     def test_nested_unversioned_image_real_tag_and_selected_cli(self):
         result = self.job.archive()

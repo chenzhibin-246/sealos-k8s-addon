@@ -127,6 +127,13 @@ class Unattended(unittest.TestCase):
             self.assertEqual([x.args[3] for x in update.call_args_list], ["authorize"])
             self.assertTrue(path.exists())
 
+    def test_download_split_media_requires_known_names_and_no_paths(self):
+        with patch.object(fetch, "transfer") as transfer:
+            for name in (None, "../k8s.py", "other.tar.gz", "kubernetes-v1.33.6.tar.gz"):
+                with self.assertRaisesRegex(RuntimeError, "--asset"):
+                    fetch.fetch("v1.8.0", "0"*64, False, 2, name)
+            transfer.assert_not_called()
+
     def test_download_resume(self):
         data = b"abcdefghij"
         sha = hashlib.sha256(data).hexdigest()

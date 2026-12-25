@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """在备料机组装离线包。只有显式指定 --download 才允许下载。"""
 import argparse
+import gzip
 import os
 from pathlib import Path
 import shutil
@@ -9,10 +10,11 @@ import tempfile
 import urllib.request
 
 import k9s_tool
+import linux_packages
 import official
 import profiles
 import singlefile
-from offline import NFS_DEB, NFS_SHA, digest, require, verify_files
+from offline import NFS_DEB, NFS_SHA, digest, require, sealos_entry, verify_files
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = "sealos-k8s-offline-amd64.tar.gz"
@@ -68,7 +70,7 @@ def prepare_packages(dest, args):
     packages = dest / "packages"
     packages.mkdir(parents=True)
     if args.host_packages:
-        # Support additional transitive dependencies on other base images.
+        # Import a previously verified host profile. Export checks the pinned package set.
         src = args.host_packages.resolve()
         files = verify_files(src, host=True)
         for name in files + ["SHA256SUMS"]:
@@ -121,13 +123,66 @@ def normalize(info):
     return info
 
 
+def sidecar(path):
+    content = digest(path) + "  " + path.name + "\n"
+    path.with_name(path.name + ".sha256").write_text(content, encoding="ascii")
+    print(content, end="")
+
+
+def compressed(path, root, names):
+    """Stable archive bytes independent of source and build timestamps."""
+    with path.open("xb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb",
+                                             compresslevel=6, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w|") as out:
+            for name in sorted(names):
+                out.add(root / name, arcname=root.name + "/" + name, recursive=False, filter=normalize)
+    sidecar(path)
+
+
+def export_media(kit, dest, components_only=False):
+    """Keep upstream assets byte-identical. Compress components and Linux dependencies separately."""
+    dest.mkdir()
+    pins = official.addons()
+    for name, sha in pins.items():
+        source = kit / name
+        require(source.is_file() and source.resolve() == source and digest(source) == sha,
+                f"缺少或不匹配的交付文件 {name}，请按 addons.lock 补齐组件和 Ubuntu、Rocky 依赖")
+    packages = kit.parent / linux_packages.DIRECTORY
+    linux_packages.export(kit, packages, pins)
+    compressed(dest / linux_packages.ARCHIVE, packages, [*linux_packages.layout(pins), "SHA256SUMS"])
+    component = dest / official.COMPONENTS
+    compressed(component, kit, official.component_pins())
+    if components_only:
+        return
+    base = kit / official.BASE
+    sha, name, version = sealos_entry((base / "SHA256SUMS").read_text())
+    images = list((base / "offline-bundle/images").glob("kubernetes-*.tar"))
+    require(len(images) == 1, "需提供唯一的 Kubernetes 集群镜像")
+    cli, image = dest / Path(name).name, dest / images[0].name
+    shutil.copyfile(base / name, cli)
+    shutil.copyfile(images[0], image)
+    require(digest(cli) == sha and digest(image) == digest(images[0]), "复制官方归档后 SHA256 不符")
+    official.check_roles(cli, image, component)
+    official.cli_archive(cli)
+    target = official.compatibility(version, official.image_archive(image))
+    require(image.name == f"kubernetes-{target}.tar", "集群镜像文件名和内部版本不符")
+    shutil.copyfile(kit / "k8s.py", dest / "k8s.py")
+    for path in (cli, image, dest / "k8s.py"):
+        sidecar(path)
+
+
 def build(args):
     require(not ((args.overlay or args.addons_from) and args.sealos_archive),
-            "更换 Sealos 必须构建完整包，增量包和组件包不包含基础 CLI")
+            "增量包和组件包不包含基础 CLI，请单独交付 Sealos 官方安装包")
     profile = singlefile.base_profile(args.sealos_archive, args.sealos_sha256)
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    require(not output.exists(), f"目标已存在 {output}")
+    require(not output.exists() and not args.output.is_symlink(), f"目标已存在 {output}")
+    if not args.overlay:
+        require(not output.name.endswith((".tar", ".tar.gz", ".tgz")), "分包输出为目录，请用 -o 指定新目录")
+    else:
+        require(output.suffix == ".tar" and not os.path.lexists(str(output) + ".sha256"),
+                "增量包请指定新的 .tar 文件名和空闲的校验文件路径")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         kit = Path(tmp) / "sealos-kit"
         kit.mkdir()
@@ -137,6 +192,12 @@ def build(args):
             (kit / "k8s.py").write_bytes(singlefile.render(profile))
             shutil.copyfile(ROOT / "README.md", kit / "README.md")
             prepare_k9s(kit / "tools", args.k9s_archive, args.download)
+            if args.overlay:
+                with tarfile.open(Path(tmp) / "overlay.tar", "w:") as out:
+                    out.add(kit, arcname=kit.name, filter=normalize)
+                os.replace(Path(tmp) / "overlay.tar", output)
+                sidecar(output)
+                return
             prepare_nfs(kit / "tools", args)
             prepare_packages(kit / "host-packages", args)
             verify_files(kit / "host-packages", host=True)
@@ -146,7 +207,7 @@ def build(args):
             for name in verify_files(args.base_dir) + ["SHA256SUMS"]:
                 (base / name).parent.mkdir(exist_ok=True, parents=True)
                 shutil.copyfile(args.base_dir / name, base / name)
-        elif not (args.overlay or args.addons_from):
+        elif not args.addons_from:
             release = args.release or Path(RELEASE)
             require(release.is_file() and digest(release) == RELEASE_SHA,
                     "需要已核验的 v1.0.0 tar.gz，或通过 --base-dir 指定解包目录")
@@ -160,15 +221,12 @@ def build(args):
                         (kit / p).parent.mkdir(exist_ok=True, parents=True)
                         with archive.extractfile(item) as src, (kit / p).open("xb") as dst:
                             shutil.copyfileobj(src, dst)
-        if not (args.overlay or args.addons_from):
+        if not args.addons_from:
             singlefile.stage_base(base, profile, args.sealos_archive)
-        # The images are already compressed. Store once without recompression.
-        with tarfile.open(Path(tmp) / "kit.tar", "w") as out:
-            out.add(kit, arcname=kit.name, filter=normalize)
-        os.replace(Path(tmp) / "kit.tar", output)
-    checksum = digest(output) + "  " + output.name + "\n"
-    Path(str(output) + ".sha256").write_text(checksum)
-    print(checksum, end="")
+        dest = Path(tmp) / "delivery"
+        export_media(kit, dest, components_only=bool(args.addons_from))
+        os.replace(dest, output)
+    print("分包输出", output)
 
 
 if __name__ == "__main__":
@@ -178,24 +236,22 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--release", type=Path, help="本地 v1.0.0 tar.gz")
     source.add_argument("--base-dir", type=Path, help="已解包的 v1.0.0 根目录")
-    source.add_argument("--overlay", action="store_true", help="打包脚本、文档、K9s 和系统依赖，集群扩容需配合原包")
-    source.add_argument("--addons-from", type=Path, help="从已发布完整包提取受信组件，供 fresh --offline-dir 复用")
+    source.add_argument("--overlay", action="store_true", help="仅打包脚本、文档和 K9s，无 Linux 系统包")
+    source.add_argument("--addons-from", type=Path, help="从旧版完整包或组件包导出组件和 Linux 依赖两个独立 tar.gz")
     parser.add_argument("--k9s-archive", type=Path, help="本地 K9s Linux amd64 官方 tar.gz")
     parser.add_argument("--nfs-deb", type=Path, help="固定版本的 Jammy amd64 NFS 验收工具")
     parser.add_argument("--debs", type=Path, default=Path("debs"), help="六个 Jammy 包的缓存目录")
-    parser.add_argument("--host-packages", type=Path, help="替换默认系统依赖，包含完整校验清单")
+    parser.add_argument("--host-packages", type=Path, help="从已核验的 Ubuntu 主机依赖目录复用锁定文件")
     parser.add_argument("--rpms", type=Path, help="Rocky 9.0 锁定 RPM 缓存目录")
     parser.add_argument("--rocky-mirror", default="https://dl.rockylinux.org")
     parser.add_argument("--extra-host-packages", type=Path, action="append", default=[],
-                        help="额外发行版的完整系统依赖目录，可重复")
+                        help="从已核验的 Rocky 主机依赖目录复用锁定文件")
     parser.add_argument("--mirror", default="https://archive.ubuntu.com/ubuntu")
-    parser.add_argument("-o", "--output", type=Path)
+    parser.add_argument("-o", "--output", type=Path, help="新输出目录，仅 --overlay 使用 .tar 文件名")
     try:
         args = parser.parse_args()
-        if args.output is None and args.addons_from:
-            args.output = Path(official.ADDONS)
         if args.output is None:
-            args.output = Path("sealos-overlay-amd64.tar" if args.overlay else "sealos-kit-amd64.tar")
+            args.output = Path(official.OVERLAY if args.overlay else "sealos-offline-amd64")
         build(args)
     except (OSError, RuntimeError, tarfile.TarError, ValueError) as exc:
         parser.exit(1, f"打包失败 {exc}\n")

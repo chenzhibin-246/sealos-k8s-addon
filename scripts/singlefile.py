@@ -10,11 +10,11 @@ import offline as host
 SOURCE = Path(__file__).resolve().parent
 # Standard-library-only modules in dependency order. No sources read from the
 # customer's working directory, no zip extraction and no generated .py files.
-LIBS = ("offline", "official", "rocky", "host_probe", "k9s_tool", "profiles", "access", "rejoin",
+LIBS = ("offline", "linux_packages", "official", "rocky", "host_probe", "k9s_tool", "profiles", "access", "rejoin",
         "reset_network", "reset", "storage_check", "cluster", "acceptance", "removal", "roundtrip")
 BUNDLED = tuple(name + ".py" for name in LIBS) + (
     "worker.py", "fetch-kit.py", "fresh.py", "nfs-fixture.sh", "egress-check.sh",
-    "addons.lock", "check-single-node-host.sh")
+    "addons.lock", "check-single-node-host.sh", "install-host-packages-offline.sh")
 
 TEMPLATE = '''#!/usr/bin/env python3
 """Kubernetes 离线部署。直接执行 python3 k8s.py 查看中文使用说明。"""
@@ -29,15 +29,16 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
   新机双节点首装    fresh          python3 k8s.py fresh --help  （加 --check-only 仅预检）
-  官方包离线首装    fresh          同一命令改用 --offline-dir /opt/offline，自动核对 CLI、集群镜像和配套组件
+  分包离线首装      fresh          分别指定 --sealos-tar、--k8s-tar 和 --addons-tar，或用 --offline-dir 自动扫描
+  Linux 依赖包                     自动读取 linux-packages-amd64.tar.gz，可用 --packages-tar 或 --packages-dir 指定
   空白主机首次安装  install        python3 k8s.py install --master-ip 192.168.7.10
   查看集群与 K9s    verify         python3 k8s.py verify --master-ip 192.168.7.10 --k9s-ui
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
   增加 Master       add-master     python3 k8s.py add-master --master-ip 192.168.7.10 --ips 192.168.7.11 192.168.7.12
-  联网获取安装包    download       需要版本和可信的 SHA256
+  联网获取分包      download       用 --asset 指定文件名，同时提供版本和可信的 SHA256
 
 只想检查两台已入群的机器时，给 check 加 --worker-ip 192.168.7.20。
-首次安装、扩容和重装自动检查主机。离线安装及日常运维请在完整包目录执行。
+首次安装、扩容和重装自动检查主机。分包首装后请保留任务中的 sealos-kit/ 工作目录，用于验收与扩容。
 其他操作    install-k9s 安装工具  /  resume 续装  /  finish-add 扩容收尾
 删除操作    remove-worker 移除节点  /  reset 清空单节点  /  reinstall 单节点重装
 测试环境    roundtrip 删除原集群数据、重建双节点集群并验收。用 --archive 本地包或 --version 联网获取
@@ -102,7 +103,7 @@ def literal(text):
 
 def add_sealos_options(parser):
     parser.add_argument("--sealos-archive", type=Path,
-                        help="替换完整包中的 CLI，使用 sealos_<版本>_linux_amd64.tar.gz")
+                        help="选择独立交付的 CLI，使用 sealos_<版本>_linux_amd64.tar.gz")
     parser.add_argument("--sealos-sha256", help="从可信渠道独立取得的新 CLI 归档 SHA256")
 
 

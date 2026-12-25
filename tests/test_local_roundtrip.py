@@ -81,6 +81,12 @@ class Offline(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     rt.arguments(ARGS + more)
 
+    def test_component_inputs_never_pass_as_complete_reinstall_archives(self):
+        for name in ("k8s-addons-amd64.tar", "sealos-addons-amd64.tar", "sealos-overlay-amd64.tar",
+                     "kubernetes-v1.33.6.tar", "sealos_5.1.1_linux_amd64.tar.gz"):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "--archive.*完整包"):
+                rt.arguments(ARGS + ["--archive", name])
+
     def test_copy_renamed_archive_without_fetch(self):
         with patch.object(self.w, "command") as command:
             self.assertIn("本地", self.w.download()["包来源"])

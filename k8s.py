@@ -11,15 +11,16 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
   新机双节点首装    fresh          python3 k8s.py fresh --help  （加 --check-only 仅预检）
-  官方包离线首装    fresh          同一命令改用 --offline-dir /opt/offline，自动核对 CLI、集群镜像和配套组件
+  分包离线首装      fresh          分别指定 --sealos-tar、--k8s-tar 和 --addons-tar，或用 --offline-dir 自动扫描
+  Linux 依赖包                     自动读取 linux-packages-amd64.tar.gz，可用 --packages-tar 或 --packages-dir 指定
   空白主机首次安装  install        python3 k8s.py install --master-ip 192.168.7.10
   查看集群与 K9s    verify         python3 k8s.py verify --master-ip 192.168.7.10 --k9s-ui
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
   增加 Master       add-master     python3 k8s.py add-master --master-ip 192.168.7.10 --ips 192.168.7.11 192.168.7.12
-  联网获取安装包    download       需要版本和可信的 SHA256
+  联网获取分包      download       用 --asset 指定文件名，同时提供版本和可信的 SHA256
 
 只想检查两台已入群的机器时，给 check 加 --worker-ip 192.168.7.20。
-首次安装、扩容和重装自动检查主机。离线安装及日常运维请在完整包目录执行。
+首次安装、扩容和重装自动检查主机。分包首装后请保留任务中的 sealos-kit/ 工作目录，用于验收与扩容。
 其他操作    install-k9s 安装工具  /  resume 续装  /  finish-add 扩容收尾
 删除操作    remove-worker 移除节点  /  reset 清空单节点  /  reinstall 单节点重装
 测试环境    roundtrip 删除原集群数据、重建双节点集群并验收。用 --archive 本地包或 --version 联网获取
@@ -27,7 +28,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 查看参数    python3 k8s.py <命令> --help
 """
 
-LIBRARIES = ('offline', 'official', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'cluster', 'acceptance', 'removal', 'roundtrip')
+LIBRARIES = ('offline', 'linux_packages', 'official', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'cluster', 'acceptance', 'removal', 'roundtrip')
 FILES = {
     'offline.py': r'''"""共享的离线节点操作。只在本机执行，由 cluster.py 协调。"""
 import argparse
@@ -319,6 +320,21 @@ def host_check(ip, final=False):
         "--cni", "cilium", "--ingress-hostnetwork", *(["--check-nfs"] if final else []))
 
 
+def deb_preview(debs):
+    """Report APT's actual transaction, including transitive dependencies, without installing."""
+    try:
+        preview = read("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o",
+                       "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
+                       "--no-install-recommends", "-s", "install", *debs,
+                       env={**os.environ, "LC_ALL": "C"})
+    except sp.CalledProcessError as exc:
+        print(exc.stdout or "", flush=True)
+        raise
+    print(preview, flush=True)
+    pending = re.findall(r"^Inst ([a-z0-9.+:-]+) ", preview, re.M)
+    print("离线依赖待处理 DEB", ", ".join(pending) or "无", flush=True)
+
+
 def preflight(ip, master=None, *, fresh=False, repair=False):
     who = identity(ip)
     clean_host()
@@ -335,9 +351,7 @@ def preflight(ip, master=None, *, fresh=False, repair=False):
     run("bash", BASE / "install-host-packages-offline.sh", "--check", DEPS)
     debs = sorted((DEPS / "packages").glob("*.deb"))
     if debs:
-        run("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o",
-            "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
-            "--no-install-recommends", "-s", "install", *debs)
+        deb_preview(debs)
     else:
         try:
             rpm_packages(test=True)
@@ -410,6 +424,8 @@ def rpm_packages(test):
     require(packages and shutil.which("rpmkeys") and shutil.which("dnf"), "缺少 RPM 或 DNF 工具")
     new = rpm_pending(packages, verify_rpm_signature)
     print("RPM 签名已核对", len(packages), "待安装", len(new), flush=True)
+    if test:
+        print("离线依赖待处理 RPM", ", ".join(p.name for p in new) or "无", flush=True)
     if new:
         cmd = ["dnf", "--noplugins", "--disablerepo=*", "--setopt=install_weak_deps=False",
                "--setopt=localpkg_gpgcheck=True", "-y"]
@@ -712,6 +728,99 @@ if __name__ == "__main__":
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         sys.exit(f"新节点操作失败 {exc}")
 ''',
+    'linux_packages.py': r'''"""DEB and RPM delivery layout and pinned profiles for the private run tree."""
+from pathlib import Path
+import shutil
+
+from offline import NFS_DEB, digest, require
+
+DIRECTORY = "linux-packages"
+ARCHIVE = "linux-packages-amd64.tar.gz"
+PROFILES = {
+    "deb": ("host-packages", "ubuntu\n22.04\nx86_64\n"),
+    "rpm": ("host-profiles/rocky-9.0-x86_64/host-packages", "rocky\n9.0\nx86_64\n"),
+}
+NFS = "tools/" + NFS_DEB
+HELP = f"请提供 {ARCHIVE} 和同名 .sha256，或用 --packages-dir 指定完整的 linux-packages 目录"
+
+
+def layout(pins):
+    paths = {"deb/nfs-check/" + NFS_DEB: NFS}
+    for kind, (profile, _) in PROFILES.items():
+        for name in pins:
+            if name.startswith(profile + "/packages/"):
+                require(name.endswith("." + kind), "系统包清单格式错误 " + name)
+                paths[kind + "/" + Path(name).name] = name
+    return paths
+
+
+def checksums(pins):
+    return "".join(f"{pins[name]}  {path}\n" for path, name in sorted(layout(pins).items()))
+
+
+def verify_package(path, expected):
+    # Recheck metadata with dpkg-deb/rpm on the target before simulating installation.
+    with path.open("rb") as src:
+        header = src.read(72)
+    if path.suffix == ".deb":
+        require(header.startswith(b"!<arch>\ndebian-binary   ") and header[66:] == b"\x60\n2.0\n"
+                and path.name.endswith(("_amd64.deb", "_all.deb")),
+                f"DEB 格式或架构不符 {path.name}，请提供 Ubuntu 22.04 amd64 的原始 DEB")
+    else:
+        require(header.startswith(b"\xed\xab\xee\xdb") and path.name.endswith((".x86_64.rpm", ".noarch.rpm")),
+                f"RPM 格式或架构不符 {path.name}，请提供 Rocky 9.0 x86_64 的原始 RPM")
+    require(digest(path) == expected, f"系统包 SHA256 不符 {path.name}，请从可信介质恢复原文件")
+
+
+def inspect(folder, pins):
+    require(folder.is_dir() and folder.resolve() == folder, f"系统依赖目录缺失或含链接 {folder}，" + HELP)
+    expected = set(layout(pins)) | {"SHA256SUMS"}
+    found = set()
+    for path in folder.rglob("*"):
+        name = path.relative_to(folder).as_posix()
+        require(not path.is_symlink(), f"系统依赖中不允许链接 {name}，" + HELP)
+        if path.is_dir():
+            require(name in ("deb", "deb/nfs-check", "rpm"), f"多余的系统包目录 {name}，" + HELP)
+            continue
+        require(path.is_file() and name in expected, f"系统包放错目录或文件不在清单中 {name}，" + HELP)
+        found.add(name)
+    if expected != found:
+        missing = sorted(expected - found)
+        raise RuntimeError(f"缺少 {len(missing)} 项系统依赖，首项 {missing[0]}，" + HELP)
+    manifest = folder / "SHA256SUMS"
+    trusted = checksums(pins).encode("ascii")
+    require(manifest.stat().st_size == len(trusted) and manifest.read_bytes() == trusted,
+            "系统包 SHA256SUMS 与内置清单不符，" + HELP)
+
+
+def export(kit, folder, pins):
+    for name, origin in layout(pins).items():
+        target = folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(kit / origin, target)
+        verify_package(target, pins[origin])
+    (folder / "SHA256SUMS").write_text(checksums(pins), encoding="ascii")
+    inspect(folder, pins)
+
+
+def stage(folder, kit, pins):
+    from roundtrip import copy_local
+    inspect(folder, pins)
+    for name, origin in layout(pins).items():
+        target = kit / origin
+        target.parent.mkdir(parents=True, exist_ok=True)
+        copy_local(folder / name, target, 128 * 1024**2)
+        verify_package(target, pins[origin])
+    # Recreate the original manifest layout used by preflight, add-worker and add-master.
+    for profile, identity in PROFILES.values():
+        manifest = "".join(f"{pins[n]}  {n[len(profile)+1:]}\n" for n in sorted(pins)
+                           if n.startswith(profile + "/") and n != profile + "/SHA256SUMS")
+        for name, content in (("HOST-OS.txt", identity), ("SHA256SUMS", manifest)):
+            target = kit / profile / name
+            with target.open("xb") as out:
+                out.write(content.encode("ascii"))
+            require(digest(target) == pins[profile + "/" + name], "系统依赖配置与内置清单不符 " + profile)
+''',
     'official.py': r'''"""Use vendor media without rebuilding the installer or changing the supplied archives."""
 import hashlib
 import json
@@ -723,24 +832,42 @@ import subprocess as sp
 import tarfile
 import tempfile
 
+import linux_packages
 import offline as host
 from offline import digest, require
 
-ADDONS = "sealos-addons-amd64.tar"
+COMPONENTS = "k8s-addons-amd64.tar.gz"
+PLAIN_COMPONENTS = "k8s-addons-amd64.tar"
+SPLIT = (COMPONENTS, PLAIN_COMPONENTS)
+ADDONS = "sealos-addons-amd64.tar"  # v1.7.0, includes system packages
+OVERLAY = "sealos-overlay-amd64.tar"
 FULL = "sealos-kit-amd64.tar"
 BASE = "sealos-k8s-offline"
 LOCK = "official.lock"
 CHECKER = "check-single-node-host.sh"
+INSTALLER = "install-host-packages-offline.sh"
+OPTIONS = "--sealos-tar、--k8s-tar、--addons-tar"
 HEX = r"[a-f0-9]{64}"
 VERSION = r"(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})"
 IMAGE = r"(?:[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/)*labring/kubernetes:v(" + VERSION + ")"
 OCI_HELP = "请用 sealos save -o kubernetes.tar 导出单个 linux/amd64 的 labring/kubernetes（containerd）OCI 集群镜像"
-MEDIA_HELP = f"请补齐配套的 {ADDONS}，也可放入 v1.6.0 的 {FULL} 复用组件"
+MEDIA_HELP = f"请补齐 {COMPONENTS} 和 {linux_packages.ARCHIVE}，旧目录可用 {ADDONS} 或 {FULL}"
 
 
 def addons():
     return {name: sha for sha, name in
             (line.split("  ") for line in host.resource("addons.lock").splitlines())}
+
+
+def component_pins():
+    return {n: sha for n, sha in addons().items()
+            if n.startswith(BASE + "/offline-bundle/") or n == "tools/k9s_Linux_amd64.tar.gz"}
+
+
+def require_full_name(path):
+    require(path.name not in (*SPLIT, linux_packages.ARCHIVE, ADDONS, OVERLAY)
+            and not path.name.startswith(("kubernetes-", "kubernetes.", "sealos_")),
+            "--archive 只接收旧版完整包，分包首装请用 fresh 和 " + OPTIONS + " 或 --offline-dir")
 
 
 def compatibility(cli, ref):
@@ -799,7 +926,11 @@ def entries(tar):
 
 def cli_archive(path):
     with tarfile.open(path, "r:gz") as tar:
-        item = entries(tar).get("sealos")
+        items = entries(tar)
+        require(not any(n in ("index.json", "oci-layout") or n.startswith(("sealos-kit/", "blobs/"))
+                        or n.endswith((".tar", ".tar.gz", ".tgz", ".deb", ".rpm")) for n in items),
+                "--sealos-tar 混入了其他包，请使用独立的 Sealos 官方二进制归档")
+        item = items.get("sealos")
         require(item and item.isfile() and item.mode & 0o111 and not item.mode & 0o6000
                 and 64 <= item.size <= 512 * 1024**2, "归档缺少可执行的 sealos，请使用官方 Linux amd64 tar.gz")
         with tar.extractfile(item) as binary:
@@ -808,10 +939,18 @@ def cli_archive(path):
                     "Sealos CLI 架构不符，请更换 linux_amd64 安装包")
 
 
+def check_image_layout(items):
+    require({"index.json", "oci-layout"} <= items.keys() and all(
+        n in ("index.json", "oci-layout", "blobs", "blobs/sha256")
+        or re.fullmatch("blobs/sha256/" + HEX, n) for n in items),
+        "--k8s-tar 只允许一个独立的 Kubernetes OCI 镜像，不能传组件包或混合包。" + OCI_HELP)
+
+
 def image_archive(path):
     """Validate descriptors and payloads without extracting any layer to the filesystem."""
     with tarfile.open(path, "r:") as tar:
         items = entries(tar)
+        check_image_layout(items)
 
         def document(name):
             item = items.get(name)
@@ -876,7 +1015,7 @@ def checksum(path, explicit=None, pinned_members=False):
                         "校验文件或上级目录可被他人改写，请移至 root 私有目录或独立指定两个 SHA256")
         return parts[0]
     require(explicit and re.fullmatch(HEX, explicit),
-            f"缺少 {sidecar.name}，请从可信渠道提供同名 .sha256 或指定对应的 --sealos-sha256 / --k8s-sha256")
+            f"缺少 {sidecar.name}，请从可信渠道提供对应 .sha256 或显式指定该文件的可信摘要")
     return explicit
 
 
@@ -896,27 +1035,126 @@ def scan(root):
                 if name == "sealos-kit":
                     companions.append(p)
                     dirs.remove(name)
-            elif name in (ADDONS, FULL):
+            elif name in (*SPLIT, ADDONS, FULL):
                 companions.append(p)
-            else:
+            elif name != OVERLAY:
                 files.append(p)
 
     def only(candidates, hint):
-        require(len(candidates) == 1, f"发现 {len(candidates)} 个候选，{hint}")
+        require(len(candidates) == 1, f"发现 {len(candidates)} 个候选，{hint}，或直接指定 " + OPTIONS)
         return candidates[0]
 
     cli = only([p for p in files if p.name.startswith("sealos_") and p.name.endswith(".tar.gz")],
                "请仅保留一个 sealos_X.Y.Z_linux_amd64.tar.gz")
     image = only([p for p in files if p.suffix == ".tar"],
                  "请仅保留一个 Kubernetes 镜像 .tar，移走增量包和其他镜像")
-    companion = only(companions, MEDIA_HELP + "，仅保留一个来源")
+    companion = only([p for p in companions if p.name in SPLIT] or companions,
+                     MEDIA_HELP + "，仅保留一个来源")
     return cli, image, companion
+
+
+def check_components(items):
+    expected = {"sealos-kit/" + n for n in component_pins()}
+    require({n for n, item in items.items() if item.isfile()} == expected,
+            f"--addons-tar 必须是独立组件包 {COMPONENTS}，请移出 Sealos、Kubernetes 集群镜像、DEB 和 RPM，核对组件清单")
+
+
+def check_roles(cli, image, companion):
+    """Catch switched, mixed and duplicate inputs before making the initial SSH connection."""
+    seen = set()
+    for option, path, limit in (("--sealos-tar", cli, 512 * 1024**2),
+                                ("--k8s-tar", image, 2**31), ("--addons-tar", companion, 2**31)):
+        require(path.is_file() and path.resolve() == path and 0 < path.stat().st_size <= limit,
+                f"{option} 文件缺失、大小异常或含链接，请指定独立的本地文件 {path}")
+        stat = path.stat()
+        identity = stat.st_dev, stat.st_ino
+        require(identity not in seen, "三个归档不能是同一文件，请分别指定 " + OPTIONS)
+        seen.add(identity)
+    require(re.fullmatch(host.SEALOS_NAME, cli.name),
+            "--sealos-tar 请指定官方 sealos_X.Y.Z_linux_amd64.tar.gz")
+    try:
+        # Only inspect the magic here. Decompress the CLI after checking its trusted digest.
+        with cli.open("rb") as src:
+            require(src.read(3) == b"\x1f\x8b\x08", "--sealos-tar 请指定独立的 Sealos gzip 归档")
+        require(image.suffix == ".tar", "--k8s-tar 请指定未压缩的独立 .tar")
+        with tarfile.open(image, "r:") as tar:
+            check_image_layout(entries(tar))
+        if companion.name.endswith(".tar.gz"):
+            # Cheap role check. The full stream and its pins are checked in the integrity stage.
+            with tarfile.open(companion, "r:gz") as tar:
+                first = tar.next()
+                require(first and first.name in {"sealos-kit/" + n for n in component_pins()},
+                        "--addons-tar 请指定独立组件包 " + COMPONENTS)
+        else:
+            require(companion.suffix == ".tar", "--addons-tar 请指定 " + COMPONENTS)
+            with tarfile.open(companion, "r:") as tar:
+                check_components(entries(tar))
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise RuntimeError("离线包无法读取，请检查 " + OPTIONS + " 的顺序、格式和文件完整性") from exc
+
+
+def package_source(a, companion):
+    if a.packages_dir or a.packages_tar:
+        return a.packages_dir or a.packages_tar
+    if not (a.archives or companion.name in SPLIT):
+        require(not a.packages_sha256, "旧版配套包没有独立的 Linux 依赖归档，请移除 --packages-sha256")
+        return None
+    roots = {companion.parent, a.offline_dir or companion.parent}
+    candidates = [root / name for root in roots for name in (linux_packages.ARCHIVE, linux_packages.DIRECTORY)
+                  if os.path.lexists(root / name)]
+    require(len(candidates) <= 1, "有多份系统依赖，请用 --packages-tar 或 --packages-dir 只指定一份")
+    if candidates:
+        return candidates[0]
+    name = linux_packages.ARCHIVE if companion.name.endswith(".tar.gz") else linux_packages.DIRECTORY
+    return (a.offline_dir or companion.parent) / name
+
+
+def check_packages(source, explicit=None):
+    if source.name.endswith(".tar.gz"):
+        require(source.resolve() == source and source.is_file() and 0 < source.stat().st_size <= 128 * 1024**2,
+                "Linux 依赖包缺失、大小异常或路径含链接，" + linux_packages.HELP)
+        require(checksum(source, explicit, pinned_members=True) == digest(source),
+                "Linux 依赖包 SHA256 不符，" + linux_packages.HELP)
+    else:
+        require(not explicit, "--packages-sha256 只用于 Linux 依赖压缩包")
+        linux_packages.inspect(source, addons())
+
+
+def unpack_pinned(source, folder, prefix, pins, limit):
+    """Read each compressed member once. Only write paths from our embedded allowlist."""
+    pending = {prefix + "/" + n: n for n in pins}
+    with tarfile.open(source, "r|gz", bufsize=1024 * 1024) as tar:
+        for item in tar:
+            name = pending.pop(item.name, None)
+            require(name and item.isfile() and not item.issparse() and 0 < item.size <= limit,
+                    f"{source.name} 有多余、重复或异常条目，请检查组件与 Linux 依赖归档")
+            limit -= item.size
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(item) as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            require(digest(target) == pins[name], f"归档内文件 SHA256 不符 {name}，请恢复可信原包")
+    require(not pending, f"{source.name} 缺少必要文件，请恢复完整的原始压缩包")
+
+
+def stage_packages(source, kit, explicit=None):
+    pins = addons()
+    if not source.name.endswith(".tar.gz"):
+        require(not explicit, "--packages-sha256 只用于 Linux 依赖压缩包")
+        linux_packages.stage(source, kit, pins)
+        return
+    check_packages(source, explicit)
+    files = {path: pins[n] for path, n in linux_packages.layout(pins).items()}
+    files["SHA256SUMS"] = hashlib.sha256(linux_packages.checksums(pins).encode("ascii")).hexdigest()
+    with tempfile.TemporaryDirectory(dir=kit.parent) as tmp:
+        unpack_pinned(source, Path(tmp), linux_packages.DIRECTORY, files, 128 * 1024**2)
+        linux_packages.stage(Path(tmp), kit, pins)
 
 
 def stage_inputs(a, kit):
     """Copy once into the new private workspace, then validate exactly what will be used."""
     from roundtrip import copy_local
-    cli, image, companion = scan(a.offline_dir)
+    cli, image, companion = a.archives or scan(a.offline_dir)
     match = re.fullmatch(host.SEALOS_NAME, cli.name)
     require(match, "Sealos 文件名或平台不符，请使用 sealos_X.Y.Z_linux_amd64.tar.gz")
     cli_sha = checksum(cli, a.sealos_sha256)
@@ -939,9 +1177,10 @@ def stage_inputs(a, kit):
     return {"cli": match[1], "cli_sha": cli_sha, "ref": ref, "image_sha": image_sha}, companion
 
 
-def extract_addons(source, kit):
+def extract_addons(source, kit, *, explicit=None, strict=False):
     """Use an allowlist of reviewed data. Never run a companion's entry or bundled checker."""
     if source.is_dir():
+        require(not strict and not explicit, "指定组件包时请提供独立的 " + COMPONENTS)
         from roundtrip import copy_local
         remaining = 2**31
         for name, expected in addons().items():
@@ -954,12 +1193,20 @@ def extract_addons(source, kit):
             require(digest(target) == expected, f"组件 SHA256 错误 {name}，" + MEDIA_HELP)
         return
     require(source.is_file() and source.resolve() == source and source.stat().st_size <= 2**31, MEDIA_HELP)
-    if os.path.lexists(str(source) + ".sha256"):
-        require(digest(source) == checksum(source, pinned_members=True), "组件来源 SHA256 不符，" + MEDIA_HELP)
+    compressed = source.name.endswith(".tar.gz")
+    if compressed or explicit or os.path.lexists(str(source) + ".sha256"):
+        require(digest(source) == checksum(source, explicit, pinned_members=True), "组件来源 SHA256 不符，" + MEDIA_HELP)
+    if compressed:
+        require(strict, "请将配套组件压缩包与 Linux 依赖分开指定")
+        unpack_pinned(source, kit, "sealos-kit", component_pins(), 2**31)
+        return
     with tarfile.open(source, "r:") as tar:
         items = entries(tar)
+        if strict:
+            check_components(items)
         remaining = 2**31
-        for name, expected in addons().items():
+        pins = component_pins() if strict else addons()
+        for name, expected in pins.items():
             item = items.get("sealos-kit/" + name)
             require(item and item.isfile() and 0 < item.size <= remaining,
                     f"缺少有效的 {name}，" + MEDIA_HELP)
@@ -971,9 +1218,14 @@ def extract_addons(source, kit):
             require(digest(target) == expected, f"组件 SHA256 错误 {name}，" + MEDIA_HELP)
 
 
-def stage_kit(kit, selection, companion):
-    extract_addons(companion, kit)
+def stage_kit(kit, selection, companion, *, explicit=None, packages_dir=None, packages_sha256=None):
+    split = packages_dir is not None or companion.name in SPLIT
+    extract_addons(companion, kit, explicit=explicit, strict=split)
     base = kit / BASE
+    if split:
+        default = linux_packages.ARCHIVE if companion.name.endswith(".tar.gz") else linux_packages.DIRECTORY
+        stage_packages(packages_dir or companion.parent / default, kit, packages_sha256)
+        (base / INSTALLER).write_bytes(host.resource(INSTALLER).encode())
     (base / CHECKER).write_bytes(host.resource(CHECKER).encode())
     (base / "SHA256SUMS").write_text(manifest(selection), encoding="ascii")
     lock = kit / LOCK
@@ -3872,6 +4124,7 @@ class Workflow:
         self.guards = []
         self.master, self.worker = a.master_ip, a.worker_ip
         self.pkg = self.root / "fixture.deb"
+        self.fixture_origin = "完整包内置"
 
     def command(self, name, argv, cwd=None):
         with (self.root / (name + ".log")).open("xb") as log:
@@ -3955,7 +4208,7 @@ class Workflow:
 
     @property
     def local_media(self):
-        return self.a.archive or getattr(self.a, "offline_dir", None)
+        return self.a.archive or getattr(self.a, "separate", False)
 
     def guard(self, ip, action):
         script = host.resource("egress-check.sh")
@@ -4003,7 +4256,7 @@ class Workflow:
         else:
             require(source.is_file(), "缺少 NFS 验收工具，需重新构建完整包或提供 --nfs-deb")
             copy_local(source, self.pkg, 2 * 1024 * 1024)
-            origin = "本地指定" if self.a.nfs_deb else "完整包内置"
+            origin = "本地指定" if self.a.nfs_deb else self.fixture_origin
         require(digest(self.pkg) == NFS_SHA, "NFS 验收工具摘要错误")
         print("NFS 验收工具", origin, NFS_SHA, flush=True)
         return {"NFS 验收工具": f"{origin} {NFS_DEB}，SHA256 {NFS_SHA}，仅临时解包",
@@ -4225,6 +4478,8 @@ def arguments(argv=None):
         require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid), "UID 格式错误")
     require(a.master_ip != a.worker_ip and a.expect_cluster_uid != a.expect_node_uid, "目标不能重复")
     if a.archive:
+        import official
+        official.require_full_name(a.archive)
         a.archive = Path(os.path.abspath(a.archive))
         require(re.fullmatch(r"[A-Za-z0-9._-]+\.tar", a.archive.name), "本地完整包文件名无效")
         a.version = "local-" + a.sha256[:12]
@@ -4467,7 +4722,7 @@ if __name__ == "__main__":
         sys.exit(f"Worker 检查或清理失败 {exc}")
 ''',
     'fetch-kit.py': r'''#!/usr/bin/env python3
-"""联网下载 GitHub Release 并校验，默认下载完整包。此命令不会安装或重装集群。"""
+"""联网下载并校验 GitHub Release 附件。分包用 --asset 指定文件名，旧版默认下载完整包。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
@@ -4482,7 +4737,9 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
-from offline import digest, require
+import linux_packages
+import official
+from offline import SEALOS_NAME, digest, require
 
 REPO = "chenzhibin-246/sealos-k8s-addon"
 BASE = f"https://github.com/{REPO}/releases/download/"
@@ -4610,10 +4867,18 @@ def transfer(cache, version, name, expected, jobs):
     return size, [cache / str(i) for i in range(count)]
 
 
-def fetch(version, expected, overlay, jobs):
+def fetch(version, expected, overlay, jobs, asset=None):
     require(re.fullmatch(r"v\d+\.\d+\.\d+", version) and re.fullmatch("[0-9a-f]{64}", expected)
             and 1 <= jobs <= 64, "需要正式版本号、可信的 SHA256 值及 1 至 64 个线程")
-    name = "sealos-overlay-amd64.tar" if overlay else "sealos-kit-amd64.tar"
+    name = official.OVERLAY if overlay else official.FULL
+    if asset is not None:
+        require(not overlay and (asset in (official.COMPONENTS, linux_packages.ARCHIVE, "k8s.py")
+                or re.fullmatch(SEALOS_NAME, asset)
+                or re.fullmatch(r"kubernetes-v" + official.VERSION + r"\.tar", asset)),
+                "--asset 请使用 Release 上的独立安装文件名")
+        name = asset
+    elif tuple(map(int, version[1:].split("."))) >= (1, 8, 0):
+        raise RuntimeError("分包发布请用 download --asset 指定附件文件名。新机请备齐分包后使用 fresh --offline-dir")
     dest = Path(name)
     checksum = Path(name + ".sha256")
     require(not os.path.lexists(dest) and not os.path.lexists(checksum), "目标已存在，请使用空目录")
@@ -4650,11 +4915,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--overlay", action="store_true")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--overlay", action="store_true", help="旧版增量包")
+    source.add_argument("--asset", help="独立附件文件名，自动核对同名 .sha256")
     parser.add_argument("--jobs", type=int, default=8)
     args = parser.parse_args()
     try:
-        fetch(args.version, args.sha256, args.overlay, args.jobs)
+        fetch(args.version, args.sha256, args.overlay, args.jobs, args.asset)
     except (OSError, RuntimeError, ValueError, KeyError, HTTPException) as exc:
         parser.exit(1, f"下载失败 {exc if isinstance(exc, RuntimeError) else type(exc).__name__}\n")
 ''',
@@ -4672,6 +4939,7 @@ import tarfile
 import acceptance as checks
 import access
 import cluster as c
+import linux_packages
 import offline as host
 import official
 import profiles
@@ -4691,10 +4959,19 @@ def arguments(argv=None):
     p.add_argument("--bootstrap-key", required=True, type=Path, help="本机 root 私有的 Worker 初始登录密钥绝对路径")
     p.add_argument("--host-fingerprint", required=True, help="独立核实的 Worker Ed25519 SHA256 指纹")
     source = p.add_mutually_exclusive_group()
-    source.add_argument("--archive", type=Path, help="本地完整包，须有同名 .sha256，绝不回退到联网下载")
-    source.add_argument("--offline-dir", type=Path, help="扫描本地官方 Sealos 包、Kubernetes OCI tar 和配套组件包或完整包")
-    p.add_argument("--sealos-sha256", help="官方 CLI 压缩包的可信 SHA256，可用同名 .sha256 代替")
-    p.add_argument("--k8s-sha256", help="Kubernetes 镜像 tar 的可信 SHA256，可用同名 .sha256 代替")
+    source.add_argument("--archive", type=Path, help="兼容旧版完整包，须有同名 .sha256")
+    source.add_argument("--offline-dir", type=Path, help="自动扫描独立的 Sealos、Kubernetes 和组件包")
+    separate = p.add_argument_group("直接指定三个独立归档（同时提供，不扫描目录）")
+    separate.add_argument("--sealos-tar", type=Path, help="官方 sealos_X.Y.Z_linux_amd64.tar.gz")
+    separate.add_argument("--k8s-tar", type=Path, help="Kubernetes OCI 集群镜像 .tar")
+    separate.add_argument("--addons-tar", type=Path, help="仅含配套组件的 " + official.COMPONENTS)
+    packages = separate.add_mutually_exclusive_group()
+    packages.add_argument("--packages-tar", type=Path, help="独立 Linux 依赖包，默认识别 " + linux_packages.ARCHIVE)
+    packages.add_argument("--packages-dir", type=Path, help="兼容解压后的 linux-packages 目录（含 deb、rpm）")
+    separate.add_argument("--packages-sha256", help="Linux 依赖包的可信 SHA256，可用同名 .sha256 代替")
+    separate.add_argument("--addons-sha256", help="组件包的可信 SHA256，可用同名 .sha256 代替")
+    separate.add_argument("--sealos-sha256", help="官方 CLI 压缩包的可信 SHA256，可用同名 .sha256 代替")
+    separate.add_argument("--k8s-sha256", help="Kubernetes 镜像 tar 的可信 SHA256，可用同名 .sha256 代替")
     source.add_argument("--version", help="隔离前从 GitHub Release 下载，格式 vX.Y.Z")
     p.add_argument("--source-on-worker", action="store_true", help="从 Worker 内网传回本地包或在 Worker 联网备料")
     p.add_argument("--sha256", help="从可信渠道获得的完整包 SHA256")
@@ -4707,15 +4984,37 @@ def arguments(argv=None):
     require(a.bootstrap_key.is_absolute() and re.fullmatch(r"SHA256:[a-zA-Z0-9/+]{43}", a.host_fingerprint),
             "需要初始密钥绝对路径及独立核实的 Worker Ed25519 SHA256 指纹")
     require(1 <= a.jobs <= 64, "下载并发数必须为 1 到 64")
-    for sha in (a.sealos_sha256, a.k8s_sha256):
-        require(sha is None or (a.offline_dir and re.fullmatch(official.HEX, sha)),
-                "官方包摘要须为 64 位小写 SHA256 且仅与 --offline-dir 配合")
-    if a.offline_dir:
+    paths = (a.sealos_tar, a.k8s_tar, a.addons_tar)
+    a.archives = None
+    if any(paths):
+        require(all(paths), "请同时指定 " + official.OPTIONS + "，或仅使用 --offline-dir")
+        require(not a.offline_dir and not a.archive and a.version is None,
+                "指定三个归档时请移除 --offline-dir、--archive 和 --version")
+        a.archives = tuple(Path(os.path.abspath(path)) for path in paths)
+        require(len(set(a.archives)) == 3, "三个参数不能指向同一个文件，请分别指定 " + official.OPTIONS)
+    a.separate = bool(a.archives or a.offline_dir)
+    if a.packages_dir:
+        require(a.separate, "--packages-dir 请与三个独立归档或 --offline-dir 配合使用")
+        require(not a.packages_sha256 and not a.packages_dir.name.endswith(".tar.gz"),
+                "--packages-dir 只接收目录，压缩包请用 --packages-tar")
+        a.packages_dir = Path(os.path.abspath(a.packages_dir))
+    if a.packages_tar:
+        require(a.separate and a.packages_tar.name.endswith(".tar.gz"),
+                "--packages-tar 需指定独立的 Linux 依赖 tar.gz，并与三个独立归档或 --offline-dir 配合")
+        a.packages_tar = Path(os.path.abspath(a.packages_tar))
+        require(a.packages_tar not in (a.archives or ()), "Linux 依赖包不能和其他归档重复")
+    for sha in (a.sealos_sha256, a.k8s_sha256, a.addons_sha256, a.packages_sha256):
+        require(sha is None or (a.separate and re.fullmatch(official.HEX, sha)),
+                "分包摘要须为 64 位小写 SHA256，仅适用于三个独立归档或 --offline-dir")
+    if a.separate:
         require(a.sha256 is None and not a.source_on_worker,
-                "--offline-dir 只读取 Master 本地文件，请移除 --sha256 和 --source-on-worker")
-        a.offline_dir = Path(os.path.abspath(a.offline_dir))
-        a.version, a.sha256 = "官方离线目录", ""
+                "分包模式只读取 Master 本地文件，请移除 --sha256 和 --source-on-worker")
+        if a.offline_dir:
+            a.offline_dir = Path(os.path.abspath(a.offline_dir))
+        a.version, a.sha256 = ("指定三个离线包" if a.archives else "官方离线目录"), ""
     elif a.archive or a.version is not None:
+        if a.archive:
+            official.require_full_name(a.archive)
         require(re.fullmatch("[0-9a-f]{64}", a.sha256 or ""), "必须提供可信的完整包 SHA256")
         if a.archive:
             require(not a.source_on_worker or a.archive.is_absolute(), "Worker 上的归档请使用绝对路径")
@@ -4726,7 +5025,7 @@ def arguments(argv=None):
             require(re.fullmatch(r"v\d+\.\d+\.\d+", a.version), "无效的 Release 版本")
     else:
         require(a.check_only and not (a.source_on_worker or a.sha256),
-                "正式首装须指定 --offline-dir，或使用 --archive / --version 和 --sha256")
+                "正式首装请指定 " + official.OPTIONS + " 或 --offline-dir，旧完整包用 --archive / --version 和 --sha256")
         a.version, a.sha256 = "主机预检", ""
     a.isolate = not a.check_only
     if a.run_dir:
@@ -4845,8 +5144,11 @@ with p.open('rb') as f:
 
     def begin(self):
         try:
+            if self.a.archives:
+                official.check_roles(*self.a.archives)
+                official.check_packages(official.package_source(self.a, self.a.archives[2]), self.a.packages_sha256)
             self.connect()
-            if self.a.sha256 or self.a.offline_dir:
+            if self.a.sha256 or self.a.separate:
                 require(shutil.disk_usage(self.root).free >= 5 * 1024**3, "离线包工作区至少需要 5 GiB 空闲")
             if self.a.sha256 and not self.a.archive:
                 self.fetch()
@@ -4871,7 +5173,7 @@ with p.open('rb') as f:
                 try:
                     result[role + " 部署条件"] = c.check_host(
                         ip, role, remote_host=ip == self.worker, log=log, transport=self.initial,
-                        strict=bool(self.a.offline_dir))
+                        strict=self.a.separate)
                 except RuntimeError as exc:
                     errors.append(str(exc))
         require(not errors, "、".join(errors) + "。请按 hosts.log 处理建议修复")
@@ -4892,14 +5194,15 @@ grep -Ex 'disableforwarding no' <<< "$config"
         return result
 
     def archive(self):
-        if self.a.offline_dir:
+        if self.a.separate:
             try:
                 self.selection, self.companion = official.stage_inputs(self.a, self.kit)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError) as exc:
                 raise RuntimeError("官方包或校验文件无法解析，请检查 Sealos tar.gz 和 .sha256。" + official.OCI_HELP) from exc
             target = self.selection
             print("Sealos", target["cli"], "Kubernetes", target["ref"], flush=True)
-            return {"包来源": "本地官方包和 " + self.companion.name, "Sealos 归档 SHA256": target["cli_sha"],
+            return {"包来源": "分别指定三个归档" if self.a.archives else "本地目录自动识别",
+                    "Sealos 归档 SHA256": target["cli_sha"],
                     "Kubernetes 归档 SHA256": target["image_sha"], "集群镜像": target["ref"],
                     "兼容性": "linux/amd64，Sealos 与 Kubernetes 版本、rootfs、containerd、OCI 摘要通过"}
         if not self.downloaded and not self.a.source_on_worker:
@@ -4912,15 +5215,24 @@ grep -Ex 'disableforwarding no' <<< "$config"
         return {"包来源": "隔离前备料" if self.downloaded else "Worker 本地文件经内网 SSH 回传"}
 
     def integrity(self):
-        if self.a.offline_dir:
+        if self.a.separate:
             try:
-                self.files = official.stage_kit(self.kit, self.selection, self.companion)
+                packages = official.package_source(self.a, self.companion)
+                self.files = official.stage_kit(self.kit, self.selection, self.companion,
+                                                explicit=self.a.addons_sha256, packages_dir=packages,
+                                                packages_sha256=self.a.packages_sha256)
             except (OSError, ValueError, EOFError, tarfile.TarError) as exc:
                 raise RuntimeError("配套组件读取失败，请检查磁盘及组件来源。" + official.MEDIA_HELP) from exc
             require(self.files["k8s.py"] == digest(host.ENTRY), "入口变化，请核对 k8s.py 校验文件")
             rt.atomic(self.root / "manifest.json", json.dumps(self.files, indent=2))
             result = {"单文件 SHA256": self.files["k8s.py"],
                       "配套组件": f"内置清单 {len(official.addons())} 个文件 SHA256 均通过"}
+            if packages:
+                self.fixture_origin = "Linux 依赖目录，deb/nfs-check"
+                paths = linux_packages.layout(official.addons())
+                result["配套组件"] = f"{len(official.component_pins())} 个独立组件文件 SHA256 均通过"
+                result["Linux 依赖"] = (f"DEB {sum(n.endswith('.deb') for n in paths)} 个（含 NFS 验收专用 1 个），"
+                                      f"RPM {sum(n.endswith('.rpm') for n in paths)} 个，格式和 SHA256 均通过")
         else:
             result = super().integrity()
         require([n for n in self.files if n.endswith(".py")] == ["k8s.py"], "请使用只有 k8s.py 的完整包")
@@ -4976,9 +5288,9 @@ grep -Ex 'disableforwarding no' <<< "$config"
             self.report.data["details"]["cgroup"] = "两机均已启用 cgroup v2"
 
     def dependencies(self):
-        self.command("master-check", self.cli("check"))
+        master_output = self.command("master-check", self.cli("check"))
         sources = sorted(n for n in self.files if n.startswith("sealos-k8s-offline/"))
-        if self.a.offline_dir:
+        if self.a.separate:
             base = self.kit / official.BASE
             version = official.selected(base)["ref"].rsplit(":", 1)[1]
             self.target_hosts(version)
@@ -5001,6 +5313,10 @@ grep -Ex 'disableforwarding no' <<< "$config"
         if self.secondary.startswith("rocky\n"):
             require("RPM 签名已核对" in output, "缺少 Rocky 验签记录")
         result = {"系统依赖": "两端离线依赖模拟通过，Worker 暂存空间充足"}
+        for role, log in (("Master", master_output), ("Worker", output)):
+            for line in log.splitlines():
+                if re.fullmatch(r"离线依赖待处理 (DEB|RPM) (无|[a-zA-Z0-9.,:_%+~ -]+)", line):
+                    result[role + " 待处理依赖"] = line.split(" ", 1)[1]
         for line in output.splitlines():
             if line.startswith("Rocky 9 正式公钥 "):
                 self.report.data["details"]["Rocky 公钥"] = line
@@ -5118,7 +5434,7 @@ def main():
     a = arguments()
     stages = STAGES
     if a.check_only:
-        stages = STAGES[:5 if a.sha256 or a.offline_dir else 2] + ["cleanup"]
+        stages = STAGES[:5 if a.sha256 or a.separate else 2] + ["cleanup"]
     rt.launch(a, Fresh, stages, "双机预检" if a.check_only else "双节点首次离线安装验收")
 
 
@@ -7420,6 +7736,121 @@ report INFO 'metrics-server 无统一额外宿主机软件包门槛，需安装�
 print_summary
 if ((FAIL_COUNT>0)); then exit 1; fi
 exit 0
+''',
+    'install-host-packages-offline.sh': r'''#!/usr/bin/env bash
+# Install a separately prepared, OS-matched host package set without repositories.
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'HELP'
+用法: install-host-packages-offline.sh --check DIR
+      install-host-packages-offline.sh --install DIR
+
+DIR 中须有 HOST-OS.txt、SHA256SUMS 和 packages/*.deb 或 packages/*.rpm。
+HOST-OS.txt 依次写发行版 ID、VERSION_ID、uname -m，各占一行。
+--check 只核对系统匹配、文件摘要和包格式；--install 只从本地文件安装。
+本脚本不会更新软件源、下载软件包或访问外部仓库。
+HELP
+}
+
+fail() { printf '[FAIL] %s\n' "$*" >&2; exit 1; }
+pass() { printf '[PASS] %s\n' "$*"; }
+
+case "${1:-}" in
+  --help|-h) usage; exit 0 ;;
+  --check|--install) mode="$1" ;;
+  *) usage >&2; exit 2 ;;
+esac
+[[ $# == 2 && -n "$2" ]] || { usage >&2; exit 2; }
+[[ "$(uname -s)" == Linux ]] || fail '仅支持目标 Linux 主机。'
+[[ -r /etc/os-release ]] || fail '无法读取 /etc/os-release。'
+# /etc/os-release is the trusted operating-system file, not package metadata.
+. /etc/os-release
+[[ -n "${ID:-}" && -n "${VERSION_ID:-}" ]] ||
+  fail '/etc/os-release 缺少 ID 或 VERSION_ID。'
+os_id="${ID,,}"
+os_version="$VERSION_ID"
+arch="$(uname -m)"
+
+[[ -d "$2" ]] || fail "系统依赖目录不存在：$2"
+pack_dir="$(cd "$2" && pwd -P)"
+[[ -s "$pack_dir/HOST-OS.txt" && -s "$pack_dir/SHA256SUMS" ]] ||
+  fail '依赖目录缺少 HOST-OS.txt 或 SHA256SUMS。'
+mapfile -t pack_os < "$pack_dir/HOST-OS.txt"
+[[ ${#pack_os[@]} == 3 ]] || fail 'HOST-OS.txt 必须恰好包含三行。'
+[[ "${pack_os[0]}" == "$os_id" &&
+   "${pack_os[1]}" == "$os_version" &&
+   "${pack_os[2]}" == "$arch" ]] ||
+  fail "系统包不匹配：包为 ${pack_os[*]}；本机为 $os_id $os_version $arch。"
+
+case "$os_id" in
+  ubuntu|debian) extension=deb; package_tool=dpkg-deb ;;
+  rhel|rocky|almalinux|centos|ol) extension=rpm; package_tool=rpm ;;
+  *) fail "未支持的系统包格式：$os_id。" ;;
+esac
+case "$arch" in
+  x86_64) deb_arch=amd64 ;;
+  aarch64|arm64) deb_arch=arm64 ;;
+  *) deb_arch='' ;;
+esac
+command -v sha256sum >/dev/null 2>&1 || fail '缺少 sha256sum，无法验证离线包。'
+command -v "$package_tool" >/dev/null 2>&1 ||
+  fail "缺少 $package_tool，无法检查系统包格式。"
+shopt -s nullglob
+packages=("$pack_dir"/packages/*."$extension")
+[[ -n "${packages[0]-}" ]] || fail "没有 packages/*.$extension 文件。"
+awk '$2 == "HOST-OS.txt" { n++ } END { exit n == 1 ? 0 : 1 }' \
+  "$pack_dir/SHA256SUMS" || fail 'SHA256SUMS 未恰好记录一次 HOST-OS.txt。'
+for package in "${packages[@]}"; do
+  [[ -f "$package" && ! -L "$package" ]] || fail "不是普通文件：$package"
+  basename="${package##*/}"
+  [[ "$basename" =~ ^[A-Za-z0-9._+%~-]+$ ]] ||
+    fail "系统包文件名含不支持的字符：$basename"
+  relative="packages/$basename"
+  awk -v file="$relative" '$2 == file { n++ } END { exit n == 1 ? 0 : 1 }' \
+    "$pack_dir/SHA256SUMS" || fail "SHA256SUMS 未恰好记录一次 $relative。"
+done
+(cd "$pack_dir" && sha256sum -c SHA256SUMS) || fail '离线系统包摘要校验失败。'
+for package in "${packages[@]}"; do
+  if [[ "$extension" == deb ]]; then
+    dpkg-deb --info "$package" >/dev/null 2>&1 ||
+      fail "DEB 格式不正确：$package"
+    package_arch="$(dpkg-deb -f "$package" Architecture)" ||
+      fail "无法读取 DEB 架构：$package"
+    [[ "$package_arch" == all || "$package_arch" == "$deb_arch" ]] ||
+      fail "DEB 架构 $package_arch 与本机 $arch 不匹配：$package"
+  else
+    rpm -qp "$package" >/dev/null 2>&1 ||
+      fail "RPM 格式不正确：$package"
+    package_arch="$(rpm -qp --qf '%{ARCH}' "$package")" ||
+      fail "无法读取 RPM 架构：$package"
+    [[ "$package_arch" == noarch || "$package_arch" == "$arch" ]] ||
+      fail "RPM 架构 $package_arch 与本机 $arch 不匹配：$package"
+  fi
+done
+pass "系统包与本机 $os_id $os_version $arch 匹配，${#packages[@]} 个文件校验通过。"
+
+[[ "$mode" == --install ]] || exit 0
+[[ "$(id -u)" == 0 ]] || fail '安装系统包需要 root 权限。'
+if [[ "$extension" == deb ]]; then
+  command -v apt-get >/dev/null 2>&1 || fail '缺少 apt-get。'
+  apt_args=(
+    -o Dir::Etc::sourcelist=/dev/null
+    -o Dir::Etc::sourceparts=-
+    --no-download --no-remove --no-install-recommends
+  )
+  DEBIAN_FRONTEND=noninteractive apt-get "${apt_args[@]}" -s install \
+    "${packages[@]}" || fail 'APT 本地依赖模拟失败；补齐依赖后重试。'
+  DEBIAN_FRONTEND=noninteractive apt-get "${apt_args[@]}" -y install \
+    "${packages[@]}" || fail 'APT 本地安装失败；检查完整依赖集合。'
+else
+  command -v dnf >/dev/null 2>&1 || fail '缺少 dnf。'
+  dnf --noplugins --disablerepo='*' --setopt=install_weak_deps=False \
+    -y install "${packages[@]}" ||
+    fail 'DNF 本地安装失败；检查完整依赖集合。'
+fi
+pass '本地系统依赖安装完成；请重新运行主机预检。'
 ''',
     'base.pins': r'''8aff53f822c3bc35f972849300b99d2b436d4b3f72ee75c60b8c36ac47f04764
 8600a385dd5f3622ca993141523ab1367ec9db38dd166807e316930e5fc17c9c

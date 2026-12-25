@@ -288,6 +288,21 @@ def host_check(ip, final=False):
         "--cni", "cilium", "--ingress-hostnetwork", *(["--check-nfs"] if final else []))
 
 
+def deb_preview(debs):
+    """Report APT's actual transaction, including transitive dependencies, without installing."""
+    try:
+        preview = read("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o",
+                       "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
+                       "--no-install-recommends", "-s", "install", *debs,
+                       env={**os.environ, "LC_ALL": "C"})
+    except sp.CalledProcessError as exc:
+        print(exc.stdout or "", flush=True)
+        raise
+    print(preview, flush=True)
+    pending = re.findall(r"^Inst ([a-z0-9.+:-]+) ", preview, re.M)
+    print("离线依赖待处理 DEB", ", ".join(pending) or "无", flush=True)
+
+
 def preflight(ip, master=None, *, fresh=False, repair=False):
     who = identity(ip)
     clean_host()
@@ -304,9 +319,7 @@ def preflight(ip, master=None, *, fresh=False, repair=False):
     run("bash", BASE / "install-host-packages-offline.sh", "--check", DEPS)
     debs = sorted((DEPS / "packages").glob("*.deb"))
     if debs:
-        run("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o",
-            "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
-            "--no-install-recommends", "-s", "install", *debs)
+        deb_preview(debs)
     else:
         try:
             rpm_packages(test=True)
@@ -379,6 +392,8 @@ def rpm_packages(test):
     require(packages and shutil.which("rpmkeys") and shutil.which("dnf"), "缺少 RPM 或 DNF 工具")
     new = rpm_pending(packages, verify_rpm_signature)
     print("RPM 签名已核对", len(packages), "待安装", len(new), flush=True)
+    if test:
+        print("离线依赖待处理 RPM", ", ".join(p.name for p in new) or "无", flush=True)
     if new:
         cmd = ["dnf", "--noplugins", "--disablerepo=*", "--setopt=install_weak_deps=False",
                "--setopt=localpkg_gpgcheck=True", "-y"]
