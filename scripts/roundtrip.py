@@ -45,7 +45,8 @@ def atomic(path, text):
 
 
 class Report:
-    def __init__(self, run, args):
+    def __init__(self, run, args, stages=STAGES, title="离线重装验收"):
+        self.order, self.title = stages, title
         self.run = run.resolve()
         self.data = {"version": args.version, "sha256": args.sha256, "master": args.master_ip,
                      "worker": args.worker_ip, "start": now(), "result": "RUNNING", "stages": {},
@@ -54,13 +55,13 @@ class Report:
 
     def save(self):
         d = self.data
-        lines = [f"# {d['version']} 离线重装验收", "",
+        lines = [f"# {d['version']} {self.title}", "",
                  f"**{d['result']}**　{d['start']} 至 {d.get('end', '执行中')}", "",
                  f"Master {d['master']}　Worker {d['worker']}", "",
                  f"预期 SHA256　`{d['sha256']}`", "",
                  "| 阶段 | 结果 | 退出码 | 耗时（秒） | 开始时间 |",
                  "| --- | --- | ---: | ---: | --- |"]
-        for name in STAGES:
+        for name in self.order:
             stage = d["stages"].get(name, {})
             lines.append(f"| {name} | {stage.get('result', '未执行')} | {stage.get('code', '')} "
                          f"| {stage.get('seconds', '')} | {stage.get('start', '')} |")
@@ -74,10 +75,10 @@ class Report:
 
     def stage(self, name, fn):
         stages = self.data["stages"]
-        require(name not in stages, "拒绝重复执行同一阶段")
+        require(name in self.order and name not in stages, "未知阶段或重复执行同一阶段")
         if name != "cleanup":
             require(all(stages.get(dep, {}).get("result") == "PASS"
-                        for dep in STAGES[:STAGES.index(name)]), f"{name} 前置步骤尚未成功")
+                        for dep in self.order[:self.order.index(name)]), f"{name} 前置步骤尚未成功")
         stage = stages[name] = {"start": now(), "result": "RUNNING"}
         self.save()
         start = time.monotonic()
@@ -247,15 +248,19 @@ class Workflow:
         return {"归档校验": f"SHA256 匹配，{(self.root / ARCHIVE).stat().st_size} 字节，"
                            f"{len(self.files)} 个文件，系统依赖、原始镜像清单及 K9s 已核验"}
 
+    def guard_ssh(self, ip, cmd, action):
+        result = c.ssh(ip, cmd)
+        if (rejoin.location(ip) / "identity").is_file() and action == "off":
+            result[result.index("-i") + 1] = str(rejoin.location(ip) / "identity")
+        return result
+
     def guard(self, ip, action):
         script = host.resource("egress-check.sh")
         if self.a.archive and action != "off":
             action += "-local"
         cmd = ["bash", "-s", "--", action, self.tag]
         if ip != self.master:
-            cmd = c.ssh(ip, cmd)
-            if (rejoin.location(ip) / "identity").is_file() and action == "off":
-                cmd[cmd.index("-i") + 1] = str(rejoin.location(ip) / "identity")
+            cmd = self.guard_ssh(ip, cmd, action)
         with (self.root / "egress.log").open("a") as out:
             print(now(), action, ip, self.tag, file=out, flush=True)
             try:
@@ -449,26 +454,32 @@ class Workflow:
             self.report.data["details"]["隔离终检"] = now() + " 第 15 阶段后双机仍阻断公网"
             print(now(), "第 15 阶段后双机公网隔离复测通过", flush=True)
 
+    def begin(self):
+        if self.a.archive and self.a.isolate:
+            self.start_offline()
+
     def run(self):
+        self.execute([self.preflight, self.hosts, self.download, self.integrity, self.prepare,
+                      self.plan, self.isolate, self.remove, self.reinstall, self.add, self.verify,
+                      lambda: checks.components(self.master, self.worker, self.kit / "sealos-k8s-offline"),
+                      self.nfs, self.health])
+
+    def execute(self, actions):
         stage = self.report.stage
         try:
             try:
-                if self.a.archive and self.a.isolate:
-                    self.start_offline()
-                stage("preflight", self.preflight)
-                stage("hosts", self.hosts)
-                stage("download", self.download)
-                stage("integrity", self.integrity)
-                stage("prepare", self.prepare)
-                stage("plan", self.plan)
-                stage("isolate", self.isolate)
-                stage("remove-worker", self.remove)
-                stage("reinstall", self.reinstall)
-                stage("add-worker", self.add)
-                stage("verify", self.verify)
-                stage("components", lambda: checks.components(self.master, self.worker))
-                stage("nfs", self.nfs)
-                stage("health", self.health)
+                order = self.report.order
+                require(order[-1] == "cleanup" and len(actions) == len(order) - 1, "阶段与执行程序不匹配")
+                try:
+                    self.begin()
+                except BaseException as exc:
+                    # Keep the complete offline window outside the numbered steps,
+                    # but still leave a specific preflight failure in the report.
+                    def failed(error=exc):
+                        raise error
+                    stage(order[0], failed)
+                for name, fn in zip(order, actions):
+                    stage(name, fn)
             finally:
                 try:
                     stage("cleanup", self.cleanup)
@@ -526,8 +537,7 @@ def arguments(argv=None):
     return a
 
 
-def main():
-    a = arguments()
+def launch(a, workflow=Workflow, stages=STAGES, title="离线重装验收"):
     host.linux()
     os.environ.update(PYTHONDONTWRITEBYTECODE="1", DEBIAN_FRONTEND="noninteractive")
     os.umask(0o077)
@@ -547,8 +557,12 @@ def main():
                     "任务目录和入口脚本须在集群清理范围外")
         path.mkdir(mode=0o700, parents=True)
         print("任务目录", path, flush=True)
-        report = Report(path, a)
-        Workflow(a, report).run()
+        report = Report(path, a, stages, title)
+        workflow(a, report).run()
+
+
+def main():
+    launch(arguments())
 
 
 if __name__ == "__main__":

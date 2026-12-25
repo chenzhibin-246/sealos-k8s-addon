@@ -18,7 +18,6 @@ ORIGIN = STATE / "host-before.json"
 PACKAGES = {"conntrack", "keyutils", "libnfsidmap1", "nfs-common", "rpcbind", "socat"}
 BINARIES = {
     "/usr/local/bin/helm": "0e3c20f221b74285e0db235e1837af340dd0957528dc701cffc26b2f8cc42fdd",
-    "/usr/local/bin/sealos": "cb4ef70ac2b5448783134ca03ba629d8e9dc3a322b7cd7ad7f860b4834107fae",
     "/usr/local/bin/k9s": k9s_tool.BINARY_SHA,
 }
 SYSCTLS = ("net.ipv4.ip_forward", "net.ipv4.ip_local_port_range")
@@ -44,12 +43,19 @@ def package_versions():
             if status == "installed" and name in PACKAGES}
 
 
+SEALOS_PATH = "/usr/local/bin/sealos"
+
+
+def verified_tools():
+    return {**BINARIES, SEALOS_PATH: host.sealos_binary_sha()}
+
+
 def baseline(ip):
     """Only restore resources the installer took over. Keep pre-existing dependencies."""
     if not Path("/usr/bin/dpkg-query").is_file():
         return None
     return {"ip": ip, "packages": sorted(package_versions()),
-            "present": [p for p in (*BINARIES, str(KEY), str(host.SYSCTL), "/etc/containers")
+            "present": [p for p in (*BINARIES, SEALOS_PATH, str(KEY), str(host.SYSCTL), "/etc/containers")
                         if Path(p).exists()],
             "sysctl": {k: read("sysctl", "-n", k) for k in SYSCTLS}}
 
@@ -200,7 +206,7 @@ def inspect_host(ip):
     before = json.loads(ORIGIN.read_text()) if ORIGIN.exists() else None
     require(before is None or before["ip"] == ip, "部署前记录与主机 IP 不匹配")
     present = before["present"] if before else []
-    for name, sha in BINARIES.items():
+    for name, sha in verified_tools().items():
         p = Path(name)
         if p.exists():
             require(not p.is_symlink() and digest(p) == sha, f"现有程序不是包内版本 {p}")
@@ -244,13 +250,14 @@ def reset_result(code, output):
 
 
 def remove_files(plan, audit):
+    tools = verified_tools()
     paths = [p for p in (*TREES, audit) if p.exists() or p.is_symlink()]
     mounts = list(map(Path, read("findmnt", "-rn", "-o", "TARGET").splitlines()))
     check_paths([*paths, STATE], mounts)
     for path in paths:
         shutil.rmtree(path)
     present = plan["present"]
-    for name, sha in BINARIES.items():
+    for name, sha in tools.items():
         p = Path(name)
         if name not in present and p.exists():
             require(not p.is_symlink() and digest(p) == sha, f"拒绝删除更改的 {p}")

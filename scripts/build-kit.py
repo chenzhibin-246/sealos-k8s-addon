@@ -121,13 +121,16 @@ def normalize(info):
 
 
 def build(args):
+    require(not (args.overlay and args.sealos_archive),
+            "更换 Sealos 必须构建完整包，增量包不包含基础 CLI")
+    profile = singlefile.base_profile(args.sealos_archive, args.sealos_sha256)
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     require(not output.exists(), f"目标已存在 {output}")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         kit = Path(tmp) / "sealos-kit"
         kit.mkdir()
-        (kit / "k8s.py").write_bytes(singlefile.render())
+        (kit / "k8s.py").write_bytes(singlefile.render(profile))
         shutil.copyfile(ROOT / "README.md", kit / "README.md")
         prepare_k9s(kit / "tools", args.k9s_archive, args.download)
         prepare_nfs(kit / "tools", args)
@@ -154,7 +157,7 @@ def build(args):
                         with archive.extractfile(item) as src, (kit / p).open("xb") as dst:
                             shutil.copyfileobj(src, dst)
         if not args.overlay:
-            verify_files(base)
+            singlefile.stage_base(base, profile, args.sealos_archive)
         # The images are already compressed. Store once without recompression.
         with tarfile.open(Path(tmp) / "kit.tar", "w") as out:
             out.add(kit, arcname=kit.name, filter=normalize)
@@ -166,6 +169,7 @@ def build(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    singlefile.add_sealos_options(parser)
     parser.add_argument("--download", action="store_true")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--release", type=Path, help="本地 v1.0.0 tar.gz")

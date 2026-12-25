@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import cluster as c
 import offline as h
+import singlefile
 
 IP = "192.168.7.10"
 NODE = {"ip": IP, "machine": "1" * 32, "name": "master1", "role": "master", "ready": True}
@@ -156,10 +157,14 @@ class Safety(unittest.TestCase):
             h.install_host_packages()
             rpm.assert_called_once_with(test=False)
 
-    def test_pinned_v1_script(self):
+    def test_pinned_v1_base_and_staged_script(self):
         source = ROOT / "scripts/check-single-node-host.sh"
-        self.assertEqual(h.digest(source),
-                         (ROOT / "sealos-k8s-offline/SHA256SUMS").read_text().split()[0])
+        original = ROOT / "sealos-k8s-offline/SHA256SUMS"
+        self.assertEqual(h.digest(original), h.MANIFEST)
+        manifest, pins = singlefile.base_profile()
+        self.assertIn(h.MANIFEST, pins)
+        self.assertEqual(h.digest(source), manifest.split()[0])
+        self.assertEqual(manifest.splitlines()[1:], original.read_text().splitlines()[1:])
         with patch.object(h, "CHECK", source):
             self.assertIn(c.CONTROLLER, h.image_refs())
         text = source.read_text()
@@ -294,7 +299,7 @@ class Workflow(unittest.TestCase):
                                            self.events.append("k9s-" + a)))
         for name, result in {"identity": NODE, "inventory": {IP: NODE},
                              "guard": ("uid1", {IP: NODE}),
-                             "read": "SealosVersion:\n  gitVersion: 5.1.1",
+                             "read": "SealosVersion:\n  gitVersion: " + h.sealos_version(),
                              "get": {"data": {"kubelet": "serverTLSBootstrap: true"}}}.items():
             ctx.enter_context(patch.object(c, name, return_value=result))
         ctx.enter_context(patch.object(c, "run", side_effect=lambda *a, **kw:

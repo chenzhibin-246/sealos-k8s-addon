@@ -34,7 +34,7 @@ python3 scripts/build-kit.py --overlay --download
 
 打包时使用 `--download` 或提供 `--rpms DIR` 自动包含 Rocky 9.0 配套依赖。两者都省略时保留原单系统离线构建方式。混合包中 `host-packages/` 为首台 Master 使用的主依赖，额外依赖位于 `host-profiles/<ID>-<VERSION_ID>-<架构>/host-packages/`。用 `--extra-host-packages DIR` 加入额外的已校验系统依赖，可重复传入，每个系统指纹仅允许一套。其他 Rocky 小版本或系统库组合需要单独备料并验证。
 
-`scripts/rocky-9.0-x86_64.lock` 固定了这次 Rocky 云镜像的 RPM 路径和摘要。该镜像报告 9.0，部分已装库来自 EL9.3。清单包含匹配这组库的 openldap-compat、sssd-nfs-idmap 和签名的 socat。可用 `--rocky-mirror` 指定保留相同目录结构的镜像站。建议保存完整缓存以免上游版本轮换。Worker 必须已经信任发行版签名密钥。预检使用 rpmkeys 和关闭所有仓库及插件的 DNF 测试事务，匹配的已装版本复用，不自动替换冲突版本。
+`scripts/rocky-9.0-x86_64.lock` 固定了这次 Rocky 云镜像的 RPM 路径和摘要。该镜像报告 9.0，部分已装库来自 EL9.3。清单包含匹配这组库的 openldap-compat、sssd-nfs-idmap 和签名的 socat。可用 `--rocky-mirror` 指定保留相同目录结构的镜像站。建议保存完整缓存以免上游版本轮换。常规扩容要求 Worker 已信任发行版签名密钥。双机正式首装可在严格验证后修复缺失的 Rocky 9 正式公钥。预检使用 rpmkeys 和关闭所有仓库及插件的 DNF 测试事务，匹配的已装版本复用，不自动替换冲突版本。
 
 完整包与增量包均包含 `tools/nfs-kernel-server_2.6.1-1ubuntu1.2_amd64.deb`，独立于六个需要安装的主机依赖。优先使用 `--nfs-deb` 或 `--debs` 下匹配固定摘要的缓存，只有备料机明确加 `--download` 才允许下载。锁定 SHA256 为 `45d38cb8e10bfa42aba149067a6ed31b1741e679a5903f3b3c164b1a93dfc35c`，临时 NFS 服务还会再次核验。构建后尝试 `k8s.py roundtrip --archive` 时必须使用同一构建的入口，完整包及同名校验文件应放在独立的只读来源目录。
 
@@ -70,4 +70,27 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 
 ## 开发和测试
 
-原始 [Bash 预检与分步安装脚本](scripts/check-single-node-host.sh) 和 v1.0.0 摘要保持兼容。`scripts/build-kit.py` 负责备料，`scripts/cluster.py` 负责首节点和扩容，`scripts/offline.py` 负责离线制品与节点操作。使用 `python3 -B -m unittest discover -s tests -v` 运行标准库测试。模拟测试覆盖两种角色的命令、顺序、身份和失败保护。上线前仍需在独立空白主机上验证断网安装、真实加节点和故障恢复。
+`scripts/fresh.py` 编排新机两节点首装，`scripts/rocky.py` 负责受限的发行版密钥修复。两者由 `scripts/singlefile.py` 内嵌。`fresh` 复用 `roundtrip.py` 的报告、互斥锁、临时网络规则和验收方法，使用独立的阶段表，不复用删除重装流程。正式首装的系统信任变更仅发生在签名、RPM 清单副本和依赖预演全部通过后。限制在匹配的 Rocky 9.0 x86_64 配置，要求 GnuPG 和 SQLite RPM 数据库。`--check-only`、普通 `check` 及扩容预演均不会导入公钥。
+
+发布验证应使用新构建的独立入口及配套完整包，分别覆盖 Master 本地介质与 `--source-on-worker` 两种来源。用无部署记录的主机先测 `fresh --check-only`，再运行一次正式 `fresh --archive`。检查 `state.json` 总结果、15 项退出码、两端隔离复测、K9s 节点与 Pod 视图、跨机 RWX 读写回收、Ingress 连续探测及临时目录清理。故障测试应覆盖错误指纹、错误摘要、损坏签名、第二台机器开启隔离失败及加入失败，不得自动重复变更。
+
+[Bash 预检与分步安装脚本](scripts/check-single-node-host.sh) 随完整包构建，原始 v1.0.0 输入仍需匹配原摘要。`scripts/build-kit.py` 负责备料，`scripts/cluster.py` 负责首节点和扩容，`scripts/offline.py` 负责离线制品与节点操作。使用 `python3 -B -m unittest discover -s tests -v` 运行标准库测试。模拟测试覆盖两种角色的命令、顺序、身份和失败保护。上线前仍需在独立空白主机上验证断网安装、真实加节点和故障恢复。
+
+## 调整 Sealos CLI 版本
+
+应用版本由下载命令的 `--version` 指定。基础包中的 Sealos CLI 有独立的版本和 SHA256。默认构建读取已校验的基础清单中的唯一客户端。构建时会把当前主机检查脚本写入私有副本，并把派生清单的摘要写入单文件。原始基础目录和它的信任摘要保持不变。
+
+更换 CLI 时只在备料机为两个生成命令传入相同的参数。下例的 `CLI` 指向已核验来源的 `sealos_<版本>_linux_amd64.tar.gz`，`CLI_SHA256` 来自独立可信渠道。其余系统依赖、K9s 和 NFS 备料沿用前文选项。
+
+```bash
+set -eu
+opts=(--sealos-archive "${CLI:?请指定本地 Sealos 压缩包}" --sealos-sha256 "${CLI_SHA256:?请核对官方 SHA256}")
+mkdir -p "${OUT:?请指定新目录}"
+python3 -B scripts/singlefile.py "${opts[@]}" -o "$OUT/k8s.py"
+python3 -B scripts/build-kit.py "${opts[@]}" --base-dir "$BASE" --host-packages "$UBUNTU_DEPS" \
+  --extra-host-packages "$ROCKY_DEPS" --k9s-archive "$K9S" --nfs-deb "$NFS_DEB" -o "$OUT/sealos-kit-amd64.tar"
+tar -xOf "$OUT/sealos-kit-amd64.tar" sealos-kit/k8s.py | cmp - "$OUT/k8s.py"
+(cd "$OUT" && sha256sum k8s.py > k8s.py.sha256)
+```
+
+新客户端只适用完整包。更换时不允许 `--overlay`，旧的基础包无法满足新入口的摘要要求。归档名、包内可执行文件报告的版本、已安装 CLI 的版本及清单必须相符。不能靠修改文件名或跳过校验替换版本。升级现有集群前须独立验证新 CLI 的 Clusterfile、初始化、扩容与重置行为。生成安装包不会升级现有控制面。

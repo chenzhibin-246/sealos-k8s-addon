@@ -10,6 +10,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
+  新机双节点首装    fresh          python3 k8s.py fresh --help  （加 --check-only 仅预检）
   空白主机首次安装  install        python3 k8s.py install --master-ip 192.168.7.10
   查看集群与 K9s    verify         python3 k8s.py verify --master-ip 192.168.7.10 --k9s-ui
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
@@ -25,7 +26,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 查看参数    python3 k8s.py <命令> --help
 """
 
-LIBRARIES = ('offline', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'cluster', 'acceptance', 'removal')
+LIBRARIES = ('offline', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'cluster', 'acceptance', 'removal', 'roundtrip')
 FILES = {
     'offline.py': r'''"""共享的离线节点操作。只在本机执行，由 cluster.py 协调。"""
 import argparse
@@ -42,6 +43,7 @@ import shutil
 import socket
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -143,16 +145,78 @@ def digest(path):
     return h.hexdigest()
 
 
+SEALOS_NAME = r"sealos_([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)_linux_amd64\.tar\.gz"
+
+
+def sealos_entry(manifest):
+    """Read a single, exact client pin from an already trusted manifest."""
+    lines = [s for s in manifest.splitlines() if "offline-bundle/bin/sealos_" in s]
+    require(len(lines) == 1, "离线清单必须包含且仅包含一个 Sealos Linux amd64 客户端")
+    match = re.fullmatch(r"([0-9a-f]{64})  (offline-bundle/bin/" + SEALOS_NAME + ")", lines[0])
+    require(match, "Sealos 归档名称或 SHA256 格式错误")
+    return match.groups()  # SHA256, path relative to base, version
+
+
+def sealos_version(base=None):
+    """Resolve at run time, including when the launcher lives outside the extracted kit."""
+    return sealos_entry(trusted_manifest((base or BASE) / "SHA256SUMS"))[2]
+
+
+def check_sealos_cli(output, base=None):
+    expected = sealos_version(base)
+    # Other sections (e.g. kubernetes) can also have a gitVersion field.
+    values = []
+    inside = False
+    for line in output.splitlines():
+        if line and not line[0].isspace():
+            inside = line.rstrip() == "SealosVersion:"
+        elif inside and line.strip().startswith("gitVersion:"):
+            values.append(line.split(":", 1)[1].strip().removeprefix("v"))
+    require(values == [expected], f"Sealos CLI 版本不匹配，需要 {expected}，请核对离线包和已安装版本")
+    return expected
+
+
+def trusted_manifest(manifest):
+    pins = EMBEDDED["base.pins"].splitlines() if EMBEDDED is not None else [MANIFEST]
+    require(not manifest.is_symlink() and manifest.is_file(), "缺少常规文件 SHA256SUMS")
+    text = manifest.read_bytes()
+    require(hashlib.sha256(text).hexdigest() in pins, "离线包清单不匹配，请使用同一构建的完整包和入口")
+    return text.decode("ascii")
+
+
+def sealos_binary_sha(check_version=False, base=None):
+    """Compute reset ownership from the trusted package, never from the installed CLI."""
+    base = base or BASE
+    sha, name, version = sealos_entry(trusted_manifest(base / "SHA256SUMS"))
+    path = base / name
+    require(path.resolve() == base.resolve() / name
+            and path.is_file() and digest(path) == sha, "Sealos 版本或归档摘要错误")
+    with tarfile.open(path, "r:gz") as tar:
+        entries = [m for m in tar if m.name == "sealos"]
+        require(len(entries) == 1 and entries[0].isfile() and entries[0].mode & 0o111
+                and not entries[0].mode & 0o6000, "Sealos CLI 归档文件异常")
+        with tar.extractfile(entries[0]) as src, tempfile.TemporaryDirectory() as folder:
+            cli = Path(folder) / "sealos"
+            with cli.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            if check_version:
+                cli.chmod(0o700)
+                check_sealos_cli(read(cli, "version", timeout=30), base)
+                if shutil.which("sealos"):
+                    check_sealos_cli(read("sealos", "version", timeout=30), base)
+                print("已核对 Sealos CLI", version, "与离线清单一致", flush=True)
+            return digest(cli)
+
+
 def verify_files(folder, host=False):
     manifest = folder / "SHA256SUMS"
     if folder.is_symlink():
         require(not host and folder.resolve() == Path("/opt/sealos-k8s-offline"),
                 "只允许指向原始 /opt/sealos-k8s-offline 目录")
     require(not manifest.is_symlink(), "清单不能为符号链接")
-    if not host:
-        require(digest(manifest) == MANIFEST, "v1.0.0 离线包清单不匹配")
+    content = manifest.read_text() if host else trusted_manifest(manifest)
     names = []
-    for line in manifest.read_text().splitlines():
+    for line in content.splitlines():
         match = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9_./%+~-]+)", line)
         require(match, f"清单格式错误 {manifest}")
         sha, name = match.groups()
@@ -239,15 +303,24 @@ def clean_host():
 
 
 def host_check(ip, final=False):
-    run("bash", CHECK, "check", "--master-ip", ip, "--sealos-version", "5.1.1",
+    run("bash", CHECK, "check", "--master-ip", ip, "--sealos-version", sealos_version(),
         "--ssh-user", "root", "--ssh-port", "22", "--ssh-auth", "key",
         "--cni", "cilium", "--ingress-hostnetwork", *(["--check-nfs"] if final else []))
 
 
-def preflight(ip, master=None):
+def preflight(ip, master=None, *, fresh=False, repair=False):
     who = identity(ip)
     clean_host()
+    if not master:
+        sealos_binary_sha(check_version=True)
     host_check(ip)
+    if master:
+        resolver()
+        require(not os.path.lexists(DNS_DROPIN), "已存在同名 kubelet DNS 配置，停止扩容")
+        # The API server and registry do not exist until after initial install.
+        for port in ((22,) if fresh else (6443, 5000)):
+            with socket.create_connection((ipv4(master), port), timeout=6):
+                print(f"已连接首台控制面 {master}:{port}")
     run("bash", BASE / "install-host-packages-offline.sh", "--check", DEPS)
     debs = sorted((DEPS / "packages").glob("*.deb"))
     if debs:
@@ -255,30 +328,76 @@ def preflight(ip, master=None):
             "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
             "--no-install-recommends", "-s", "install", *debs)
     else:
-        rpm_packages(test=True)
-    if master:
-        resolver()
-        require(not os.path.lexists(DNS_DROPIN), "已存在同名 kubelet DNS 配置，停止扩容")
-        for port in (6443, 5000):
-            with socket.create_connection((ipv4(master), port), timeout=6):
-                print(f"已连接首台控制面 {master}:{port}")
+        try:
+            rpm_packages(test=True)
+        except MissingRockyKey:
+            if not (master and fresh and repair):
+                raise
+            from rocky import repair_key
+            repair_key()
+            # The system trust store must now pass the original verification
+            # and the complete offline DNF test, without any bypass flags.
+            rpm_packages(test=True)
+            print("Rocky 9 官方公钥已修复，系统验签和 DNF 事务模拟通过", flush=True)
     return who
+
+
+class MissingRockyKey(RuntimeError):
+    """The only signature failure eligible for unattended fresh-host repair."""
+
+
+def verify_rpm_signature(path):
+    try:
+        sig = read("rpmkeys", "--checksig", path, env={**os.environ, "LC_ALL": "C"})
+    except sp.CalledProcessError:
+        sig = ""
+    if sig.endswith("digests signatures OK"):
+        return
+    # The short report combines NOKEY, BAD and unsigned packages. Only offer
+    # vendor trust setup for an intact package with the expected signing key.
+    check = sp.run(["rpmkeys", "--checksig", "--verbose", path], text=True,
+                   env={**os.environ, "LC_ALL": "C"}, stdout=sp.PIPE, stderr=sp.STDOUT)
+    details = check.stdout or ""
+    key = "/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+    if (re.search(r"key ID (?:702d426d)?350d275d:\s*NOKEY\b", details, re.I)
+            and not re.search(r"\b(?:BAD|FAILED|NOT OK|NOTTRUSTED)\b", details, re.I)
+            and (DEPS / "HOST-OS.txt").read_text().splitlines()[:2] == ["rocky", "9.0"]):
+        raise MissingRockyKey(
+            f"RPM 签名校验失败 {path.name}，NOKEY 350d275d。请在目标机执行 rpm -V rocky-gpg-keys "
+            f"和 gpg --show-keys --with-fingerprint {key}，对照 https://rockylinux.org/resources/gpg-key-info "
+            "核对完整指纹 21CB256AE16FC54C6E652949702D426D350D275D。仅当文件完整、指纹一致且获准修改信任库时，"
+            f"执行 rpmkeys --import {key}，再运行原预检。脚本未导入密钥。")
+    raise RuntimeError(f"RPM 缺少可信签名或文件损坏 {path.name}。请执行 rpmkeys --checksig --verbose "
+                       f"{path}，核对来源、发行版、SHA256 与签名并更换异常文件，禁止跳过验签。")
+
+
+RPM_SPEC = "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}"
+
+
+def rpm_inventory(*options):
+    return set(read("rpm", *options, "-qa", "--qf", RPM_SPEC + "\\n").splitlines())
+
+
+def rpm_pending(packages, verify, *, installed=None, query_db=None):
+    if installed is None:
+        installed = rpm_inventory()
+    names = {s.split()[0] for s in installed}
+    options = ["--dbpath", query_db] if query_db else []
+    new = []
+    for path in packages:
+        verify(path)
+        spec = read("rpm", *options, "-qp", "--qf", RPM_SPEC, path)
+        if spec not in installed:
+            require(spec.split()[0] not in names, f"拒绝替换现有系统包，请匹配目标镜像 {spec}")
+            new.append(path)
+    return new
 
 
 def rpm_packages(test):
     verify_files(DEPS, host=True)
     packages = sorted((DEPS / "packages").glob("*.rpm"))
     require(packages and shutil.which("rpmkeys") and shutil.which("dnf"), "缺少 RPM 或 DNF 工具")
-    installed = set(read("rpm", "-qa", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n").splitlines())
-    names = {s.split()[0] for s in installed}
-    new = []
-    for path in packages:
-        sig = read("rpmkeys", "--checksig", path)
-        require(sig.endswith("digests signatures OK"), f"RPM 缺少可信签名 {path.name}")
-        spec = read("rpm", "-qp", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}", path)
-        if spec not in installed:
-            require(spec.split()[0] not in names, f"拒绝替换现有系统包，请匹配目标镜像 {spec}")
-            new.append(path)
+    new = rpm_pending(packages, verify_rpm_signature)
     print("RPM 签名已核对", len(packages), "待安装", len(new), flush=True)
     if new:
         cmd = ["dnf", "--noplugins", "--disablerepo=*", "--setopt=install_weak_deps=False",
@@ -509,9 +628,26 @@ def drop_admin_copy(expected, check_only=False):
             print("已清除 Sealos 自动写入的同摘要管理员配置副本")
 
 
+def fresh_identity(ip):
+    who = identity(ip)
+    clean_host()
+    require(not shutil.which("sealos"), "已有 Sealos，请确认是否为专用空机，禁止覆盖")
+    for path in (KEY, KEY.with_suffix(".pub"), Path("/var/lib/sealos-k8s-reset/pending.json")):
+        require(not os.path.lexists(path), f"已有部署密钥或未完成操作 {path}，请核对主机")
+    for path in (KEY.parent, KEY.parent / "authorized_keys", KEY.parent / "known_hosts"):
+        if os.path.lexists(path):
+            require(path.resolve() == path and path.stat().st_uid == 0 and not path.stat().st_mode & 0o022
+                    and (path.is_dir() if path == KEY.parent else path.is_file()),
+                    f"请修复 SSH 文件路径、属主或权限 {path}")
+    require(shutil.disk_usage("/var/lib").free >= 10 * 1024**3,
+            "新机 /var/lib 空间不足，请扩容至至少 10 GiB")
+    return who
+
+
 def remote_main():
     parser = argparse.ArgumentParser(description="内部节点操作，由首个 Master 调用")
-    parser.add_argument("action", choices=["check", "prepare", "images", "tls", "dns-start", "dns-stop"])
+    parser.add_argument("action", choices=["check", "prepare", "images", "tls", "dns-start", "dns-stop",
+                                           "fresh-id", "fresh-check", "fresh-repair"])
     parser.add_argument("ip", type=ipv4)
     parser.add_argument("master", type=ipv4)
     parser.add_argument("machine", nargs="?")
@@ -519,9 +655,18 @@ def remote_main():
     args = parser.parse_args()
     linux()
     who = identity(args.ip)
+    if args.action == "fresh-id":
+        require((KEY.parent / "authorized_keys").is_file(), "缺少 Worker 初始授权文件，请核对 root 公钥登录")
+        print(json.dumps(fresh_identity(args.ip)))
+        return
     if args.action != "check":
         require(args.machine == who["machine"], "远端机器标识变化")
-    if args.action in ("check", "prepare"):
+    if args.action in ("fresh-check", "fresh-repair"):
+        fresh_identity(args.ip)
+        files_to_send()
+        preflight(args.ip, args.master, fresh=True, repair=args.action == "fresh-repair")
+        print("Worker 空机离线依赖检查通过")
+    elif args.action in ("check", "prepare"):
         files_to_send()
         preflight(args.ip, args.master)
         if args.action == "prepare":
@@ -556,6 +701,87 @@ if __name__ == "__main__":
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         sys.exit(f"新节点操作失败 {exc}")
 ''',
+    'rocky.py': r'''"""Offline repair for a missing Rocky 9 release key, only during fresh provisioning."""
+from contextlib import closing
+from pathlib import Path
+import shutil
+import tempfile
+
+import offline as host
+from offline import read, require, run
+
+# https://rockylinux.org/resources/gpg-key-info  (Rocky Linux 9, not the testing key)
+KEY = Path("/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9")
+FINGERPRINT = "21CB256AE16FC54C6E652949702D426D350D275D"
+
+
+def checked_key(folder):
+    require(shutil.which("gpg"), "请用 Rocky 9 离线介质补齐 GnuPG 后再试，禁止跳过验签")
+    require(KEY.is_file() and KEY.resolve() == KEY and KEY.stat().st_size < 65536 and
+            all(p.stat().st_uid == 0 and not p.stat().st_mode & 0o022 for p in (KEY, *KEY.parents)),
+            "Rocky 公钥路径、属主或权限异常，请用官方介质恢复 rocky-gpg-keys")
+    require(read("rpm", "-q", "--qf", "%{NAME}", "-f", KEY) == "rocky-gpg-keys",
+            "Rocky 公钥归属错误，拒绝导入")
+    # Validate and import the same root-private snapshot, never a URL or a key from the kit.
+    candidate = folder / "vendor.asc"
+    candidate.write_bytes(KEY.read_bytes())
+    require(not read("rpm", "-V", "rocky-gpg-keys") and candidate.read_bytes() == KEY.read_bytes(),
+            "Rocky 公钥文件有差异，请从可信介质恢复 rocky-gpg-keys")
+    fields = read("gpg", "--batch", "--no-options", "--homedir", folder, "--with-colons",
+                  "--show-keys", candidate).splitlines()
+    keys = [row.split(":") for row in fields if row.startswith("pub:")]
+    fingerprints = [row.split(":")[9] for row in fields if row.startswith("fpr:")]
+    require(len(keys) == 1 and keys[0][1] not in ("r", "e", "d", "i") and fingerprints == [FINGERPRINT],
+            "Rocky 9 公钥指纹不符或密钥不可用，拒绝导入，请核对官方发布密钥")
+    return candidate
+
+
+def test_inventory(folder, candidate, pending, snapshot):
+    """Prove dependency closure against a private snapshot before touching system trust."""
+    import sqlite3
+    db = Path(read("rpm", "--eval", "%{_dbpath}")).resolve()
+    require(db in (Path("/var/lib/rpm"), Path("/usr/lib/sysimage/rpm"))
+            and read("rpm", "--eval", "%{_db_backend}") == "sqlite", "RPM 数据库格式不受支持，停止自动修复")
+    mirror = folder / "inventory"
+    mirror.mkdir(mode=0o700)
+    with closing(sqlite3.connect((db / "rpmdb.sqlite").as_uri() + "?mode=ro", uri=True)) as source, \
+            closing(sqlite3.connect(str(mirror / "rpmdb.sqlite"))) as dest:
+        source.backup(dest)
+    require(snapshot == host.rpm_inventory("--dbpath", mirror), "系统软件包清单变化，请停止其他事务后重试")
+    run("rpmkeys", "--dbpath", mirror, "--import", candidate)
+    if pending:
+        run("rpm", "--dbpath", mirror, "--test", "-i", *pending)
+
+
+def repair_key():
+    require(read("sh", "-ec", '. /etc/os-release; printf "%s %s" "$ID" "$VERSION_ID"') == "rocky 9.0"
+            and (host.DEPS / "HOST-OS.txt").read_text().splitlines() == ["rocky", "9.0", "x86_64"],
+            "仅允许修复匹配的 Rocky 9.0 x86_64 新机")
+    host.verify_files(host.DEPS, host=True)
+    packages = sorted((host.DEPS / "packages").glob("*.rpm"))
+    require(packages, "没有可验签的 Rocky RPM")
+    require("350d275d" not in read("rpm", "-qa", "gpg-pubkey*", "--qf", "%{version}\\n").lower().splitlines(),
+            "同名 RPM 密钥已存在但未通过验签，请检查系统信任库")
+    with tempfile.TemporaryDirectory(prefix="sealos-vendor-") as tmp:
+        root = Path(tmp)
+        candidate = checked_key(root)
+        db = root / "vendor-only"
+        db.mkdir(mode=0o700)
+        run("rpm", "--dbpath", db, "--initdb")
+        run("rpmkeys", "--dbpath", db, "--import", candidate)
+
+        def verify(path):
+            result = read("rpmkeys", "--dbpath", db, "--checksig", path)
+            require(result.endswith("digests signatures OK"), f"厂商公钥独立验签失败 {path.name}")
+
+        installed = host.rpm_inventory()
+        pending = host.rpm_pending(packages, verify, installed=installed, query_db=db)
+        test_inventory(root, candidate, pending, installed)
+        require(installed == host.rpm_inventory(), "系统软件包清单变化，请停止其他事务后重试")
+        print("Rocky 9 正式公钥", FINGERPRINT, "独立验签通过", len(packages), "个 RPM，事务预演成功", flush=True)
+        run("rpmkeys", "--import", candidate)
+        print("已导入 Rocky 9 正式公钥，重新核验系统信任和依赖", flush=True)
+''',
     'host_probe.py': r'''"""Read-only, stdlib only. Also run via 'python3 -I -B -' over verified SSH."""
 import gzip
 import json
@@ -575,6 +801,35 @@ IP_SET IP_SET_HASH_IP NETFILTER_XT_MATCH_COMMENT VXLAN GENEVE FIB_RULES""".split
 TOOLS = """ip ss modprobe iptables sysctl ssh ssh-keygen sshd openssl systemctl
 bash curl tar sha256sum findmnt getconf""".split()
 PORTS = {80, 443, 2379, 2380, 5000, 6443, 10250, 10257, 10259}
+
+
+def remedy(item, role):
+    """Give actionable instructions without changing a host during detection."""
+    if item == "离线系统支持":
+        return ("重装要求 Ubuntu 22.04 控制面，请核对节点角色。Rocky 9.0 可作 Worker。"
+                if role == "reinstall" else "核对 /etc/os-release，使用与离线包依赖匹配的系统和架构。")
+    for prefix, note in (
+        ("Linux/root", "使用 Linux x86_64 主机并以 root 执行。"),
+        ("Python", "离线安装 Python 3.9 或更高版本，再用对应解释器重试。"),
+        ("可用 CPU", "增加可用 CPU 至少到 2 核，检查 CPU 亲和性限制。"),
+        ("内存", "将可用内存增至 2 GiB 以上，完整组件建议至少 4 GiB。"),
+        ("/var/", "用 df -h /var/lib /var/tmp 检查分区，扩容或迁移无关文件后重试。"),
+        ("systemd", "使用以 systemd 为 PID 1 并启用 cgroup 的完整主机。"),
+        ("swap", "用 swapon --show 核对交换设备，确认内存足够再停用并移除自动挂载。"),
+        ("glibc", "确认系统为 glibc 发行版，补齐 getconf 和 glibc。"),
+        ("Cilium", "核对 /boot/config-$(uname -r)，切换到支持所列内核选项的 5.10+ 内核。"),
+        ("基础命令", "按上方缺失列表用本系统的离线软件源补齐命令，确认 root 的 PATH。"),
+        ("overlay", "安装与运行内核匹配的模块，检查 modprobe -n overlay 和 modprobe -n br_netfilter。"),
+        ("IPv4 转发", "已有节点请核对 sysctl net.ipv4.ip_forward 并按部署要求启用转发。空机安装会自动配置。"),
+        ("主机名", "设置集群内唯一且符合 DNS 命名规则的小写主机名。"),
+        ("本机私网地址", "用 ip -br -4 addr 确认本机私网地址，修正命令中的目标 IP。"),
+        ("SSH", "检查 sshd -t、22 端口和受限的 root 公钥登录，保留现有管理连接。"),
+        ("时间同步", "核对 timedatectl，配置可达的内网时间源并等时钟同步。"),
+        ("K8s / Ingress", "用 ss -lntp 确认端口占用者，核对业务归属，优先使用空闲主机。"),
+    ):
+        if item.startswith(prefix):
+            return note
+    return "核对该项的检测值与要求，修复后重新执行 check。"
 
 
 def read(*cmd):
@@ -897,7 +1152,7 @@ if line not in old.splitlines():
 """
 
 
-def bootstrap(master, ip, key, fingerprint, ssh, append_line):
+def verified_host(ip, key, fingerprint):
     require(key.is_absolute() and key.resolve() == key and key.is_file()
             and key.stat().st_uid == 0 and not key.stat().st_mode & 0o077,
             "初始登录密钥须为本机 root 私有的绝对路径")
@@ -906,14 +1161,27 @@ def bootstrap(master, ip, key, fingerprint, ssh, append_line):
     require(re.fullmatch(re.escape(ip) + r" ssh-ed25519 [a-zA-Z0-9/+=]+", host)
             and read("ssh-keygen", "-lf", "-", input=host + "\n").split()[1] == fingerprint,
             "远端 Ed25519 主机指纹不匹配")
-    trust = KEY.parent / "known_hosts"
-    require(trust.resolve() == trust and trust.is_file(), "缺少原始 Master 信任记录")
+    return host
+
+
+def already_known(trust, ip, host):
+    if not trust.exists() and not trust.is_symlink():
+        return False
+    require(trust.resolve() == trust and trust.is_file(), "请检查 Master 的 known_hosts 文件")
     found = sp.run(["ssh-keygen", "-F", ip, "-f", trust], capture_output=True, text=True)
     if found.returncode == 1 and not found.stderr:
+        return False
+    require(found.returncode == 0 and any(s.split()[1:3] == host.split()[1:3]
+            for s in found.stdout.splitlines()), "已有不同主机密钥，请核实 " + ip)
+    return True
+
+
+def bootstrap(master, ip, key, fingerprint, ssh, append_line):
+    host = verified_host(ip, key, fingerprint)
+    trust = KEY.parent / "known_hosts"
+    require(trust.resolve() == trust and trust.is_file(), "缺少原始 Master 信任记录")
+    if not already_known(trust, ip, host):
         append_line(trust, host)
-    else:
-        require(found.returncode == 0 and any(s.split()[1:3] == host.split()[1:]
-                for s in found.stdout.splitlines()), "已有不同主机密钥，请核实")
     pub = KEY.with_suffix(".pub").read_text().strip()
     require(re.fullmatch(r"ssh-ed25519 \S+ sealos-default", pub) and
             read("ssh-keygen", "-y", "-P", "", "-f", KEY).split()[:2] == pub.split()[:2],
@@ -1304,7 +1572,6 @@ ORIGIN = STATE / "host-before.json"
 PACKAGES = {"conntrack", "keyutils", "libnfsidmap1", "nfs-common", "rpcbind", "socat"}
 BINARIES = {
     "/usr/local/bin/helm": "0e3c20f221b74285e0db235e1837af340dd0957528dc701cffc26b2f8cc42fdd",
-    "/usr/local/bin/sealos": "cb4ef70ac2b5448783134ca03ba629d8e9dc3a322b7cd7ad7f860b4834107fae",
     "/usr/local/bin/k9s": k9s_tool.BINARY_SHA,
 }
 SYSCTLS = ("net.ipv4.ip_forward", "net.ipv4.ip_local_port_range")
@@ -1330,12 +1597,19 @@ def package_versions():
             if status == "installed" and name in PACKAGES}
 
 
+SEALOS_PATH = "/usr/local/bin/sealos"
+
+
+def verified_tools():
+    return {**BINARIES, SEALOS_PATH: host.sealos_binary_sha()}
+
+
 def baseline(ip):
     """Only restore resources the installer took over. Keep pre-existing dependencies."""
     if not Path("/usr/bin/dpkg-query").is_file():
         return None
     return {"ip": ip, "packages": sorted(package_versions()),
-            "present": [p for p in (*BINARIES, str(KEY), str(host.SYSCTL), "/etc/containers")
+            "present": [p for p in (*BINARIES, SEALOS_PATH, str(KEY), str(host.SYSCTL), "/etc/containers")
                         if Path(p).exists()],
             "sysctl": {k: read("sysctl", "-n", k) for k in SYSCTLS}}
 
@@ -1486,7 +1760,7 @@ def inspect_host(ip):
     before = json.loads(ORIGIN.read_text()) if ORIGIN.exists() else None
     require(before is None or before["ip"] == ip, "部署前记录与主机 IP 不匹配")
     present = before["present"] if before else []
-    for name, sha in BINARIES.items():
+    for name, sha in verified_tools().items():
         p = Path(name)
         if p.exists():
             require(not p.is_symlink() and digest(p) == sha, f"现有程序不是包内版本 {p}")
@@ -1530,13 +1804,14 @@ def reset_result(code, output):
 
 
 def remove_files(plan, audit):
+    tools = verified_tools()
     paths = [p for p in (*TREES, audit) if p.exists() or p.is_symlink()]
     mounts = list(map(Path, read("findmnt", "-rn", "-o", "TARGET").splitlines()))
     check_paths([*paths, STATE], mounts)
     for path in paths:
         shutil.rmtree(path)
     present = plan["present"]
-    for name, sha in BINARIES.items():
+    for name, sha in tools.items():
         p = Path(name)
         if name not in present and p.exists():
             require(not p.is_symlink() and digest(p) == sha, f"拒绝删除更改的 {p}")
@@ -1888,7 +2163,7 @@ def match(who, node):
 
 
 def cluster_hosts(text):
-    # Sealos 5.1.1 serializes spec.hosts as a sequence of ips and roles.
+    # The supported Clusterfile format stores a sequence of IPs and roles.
     require("\n  phase: ClusterSuccess" in text and "\n  hosts:\n" in text
             and K8S_IMAGE in text, "Clusterfile 状态或集群镜像不匹配")
     hosts = {}
@@ -2152,7 +2427,7 @@ def verify(ip, tests=()):
     print("验收通过", len(nodes), "个节点", flush=True)
 
 
-def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=None):
+def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=None, transport=None):
     """Probe deployment prerequisites without requiring a running node to be empty."""
     label = ("Worker" if role == "worker" else "Master") + " " + ipv4(ip)
 
@@ -2164,7 +2439,7 @@ def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=No
     emit(f"\n=== {label} 主机部署条件检查（只读） ===")
     try:
         if remote_host:
-            cmd = ssh(ip, ["python3", "-I", "-B", "-", ip])
+            cmd = (transport or ssh)(ip, ["python3", "-I", "-B", "-", ip])
             facts = json.loads(read(*cmd, input=host.resource("host_probe.py"), timeout=60))
         else:
             facts = host_probe.collect(ip)
@@ -2174,6 +2449,8 @@ def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=No
         raise RuntimeError(f"{label} 无法完整检查，请核对 SSH、Python 和系统工具") from exc
     for status, item, value in rows:
         emit(f"[{status}] {item}  {value}")
+        if status in ("FAIL", "WARN"):
+            emit(f"  处理建议  {host_probe.remedy(item, role)}")
     failed = [item for status, item, _ in rows if status == "FAIL"]
     require(not failed, f"{label} 不满足部署条件，停止操作。未通过项 " + "、".join(failed))
     warnings = [item for status, item, _ in rows if status == "WARN"]
@@ -2307,14 +2584,18 @@ def stage(master, node, names):
     require(re.fullmatch(r"/var/tmp/sealos-join\.[a-zA-Z0-9]{10}", folder),
             "远端临时目录异常")
     node["stage"] = folder
+    transfer(ssh, ip, folder, KIT, sources, root, packages)
+    remote(node, master, "check")
+
+
+def transfer(transport, ip, folder, kit, sources, root, packages):
     # Only transfer explicit artifact paths. Never include SSH keys or kubeconfigs.
-    with sp.Popen(["tar", "-cf", "-", "-C", KIT, *sources, "-C", root, *packages], stdout=sp.PIPE) as src:
+    with sp.Popen(["tar", "-cf", "-", "-C", kit, *sources, "-C", root, *packages], stdout=sp.PIPE) as src:
         try:
-            run(*ssh(ip, ["tar", "-C", folder, "-xf", "-"]), stdin=src.stdout, timeout=900)
+            run(*transport(ip, ["tar", "-C", folder, "-xf", "-"]), stdin=src.stdout, timeout=900)
         finally:
             src.stdout.close()
         require(src.wait() == 0, "发送离线包失败")
-    remote(node, master, "check")
 
 
 def cleanup(targets):
@@ -2388,8 +2669,7 @@ def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
     require(all(n["ready"] for n in nodes.values()), "已有节点未就绪")
     require(KEY.is_file() and not KEY.is_symlink() and KEY.stat().st_mode & 0o077 == 0,
             "首个控制面的专用 SSH 密钥缺失或权限错误")
-    require(re.search(r"^\s+gitVersion: 5\.1\.1$", read("sealos", "version").split(
-        "SealosVersion:")[-1], re.M), "扩容需要 Sealos 5.1.1")
+    host.check_sealos_cli(read("sealos", "version"))
     run("sealos", "inspect", K8S_IMAGE, stdout=sp.DEVNULL)
     require("serverTLSBootstrap: true" in
             get("-n", "kube-system", "cm", "kubelet-config")["data"]["kubelet"].splitlines(),
@@ -2559,7 +2839,7 @@ def main():
 if __name__ == "__main__":
     main()
 ''',
-    'acceptance.py': r'''"""Read-only gates and acceptance probes for the two-node round trip."""
+    'acceptance.py': r'''"""Read-only checks for two-node installation and replacement workflows."""
 import base64
 import datetime as dt
 import http.client
@@ -2569,6 +2849,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess as sp
+import time
 from urllib.parse import quote
 
 import cluster as c
@@ -2723,7 +3004,7 @@ def coverage(pods):
     return len(current) if current and current <= reported else 0
 
 
-def components(master, worker):
+def components(master, worker, base=None):
     uid, nodes = c.guard(master)
     require(c.kube("get", "--raw=/livez") == "ok", "API livez 失败")
     c.etcd(master, nodes)
@@ -2760,14 +3041,81 @@ crictl version
     require(remote(worker, "curl", "-q", "-fsS", "--max-time", "8", "--noproxy", "*",
                    "--cacert", c.CA, "https://apiserver.cluster.local:6443/readyz") == "ok",
             "Worker 访问控制面失败")
-    require(re.search(r"gitVersion:\s+5\.1\.1\b", read("sealos", "version"))
-            and read("helm", "version", "--short").split("+")[0] == "v3.21.0", "工具版本异常")
+    sealos = host.check_sealos_cli(read("sealos", "version"), base)
+    require(read("helm", "version", "--short").split("+")[0] == "v3.21.0", "Helm 版本异常")
     require(host.digest(k9s_tool.TARGET) == k9s_tool.BINARY_SHA, "K9s 摘要不匹配")
     return {"控制面": "Kubernetes v1.33.6，etcd、控制器、调度器、kubelet TLS、CSR 正常",
-            "节点": "Sealos 5.1.1，containerd 1.7.29，CRI、IPVS、kube-proxy 和 lvscare 正常",
+            "节点": f"Sealos {sealos}，containerd 1.7.29，CRI、IPVS、kube-proxy 和 lvscare 正常",
             "Helm v3.21.0": "，".join(f"{k} {v}" for k, v in c.RELEASES.items()),
             "Cilium / Hubble": "两端 2/2 可达", "仓库鉴权及镜像标签": registry(master),
             "Pod CPU 和内存指标": f"{counts}/{len(pods)}"}
+
+
+def runtime_images(master, worker):
+    """Check running image IDs against the right node's local CRI and containerd inventory."""
+    _, nodes = c.guard(master)
+    pods = scope()
+    counts = {}
+    for ip in (master, worker):
+        def local(*argv):
+            return read(*argv, timeout=35) if ip == master else remote(ip, *argv)
+
+        table = local("ctr", "-n", "k8s.io", "images", "list")
+        registered = {cols[2] for row in table.splitlines() if len(cols := row.split()) >= 3
+                      and re.fullmatch("sha256:[0-9a-f]{64}", cols[2])}
+        require(registered, f"{ip} 缺少 containerd k8s.io 镜像清单")
+        for image in json.loads(local("crictl", "images", "-o", "json"))["images"]:
+            registered.add(image["id"])
+            registered.update(s.split("@")[-1] for s in image.get("repoDigests") or [])
+        count = 0
+        for pod in pods:
+            if pod["spec"]["nodeName"] != nodes[ip]["name"]:
+                continue
+            for status in pod["status"]["containerStatuses"]:
+                image_id = status["imageID"].split("@")[-1].split("://")[-1]
+                require(status["ready"] and status["state"].get("running") is not None
+                        and image_id and image_id in registered, f"{ip} 运行镜像未匹配 {status['name']}")
+                print("运行镜像", ip, status["image"], image_id, flush=True)
+                count += 1
+        require(count, f"{ip} 未发现运行中的系统容器")
+        counts[ip] = count
+    return {"运行容器镜像": "，".join(f"{k} 已核对 {v} 个容器" for k, v in counts.items())}
+
+
+def ingress_readiness():
+    """Repeat the controller's actual HTTP readiness probe and detect new Warning events."""
+    ns = "ingress-nginx"
+    pods = [p for p in items("pods", "-n", ns)
+            if p["metadata"]["name"].startswith("ingress-nginx-controller-")]
+    require(len(pods) == 1, "预期一个 Ingress Controller")
+    pod = pods[0]
+    name, uid = pod["metadata"]["name"], pod["metadata"]["uid"]
+    ip = pod["status"]["podIP"]
+    probe = pod["spec"]["containers"][0]["readinessProbe"]
+    http = probe["httpGet"]
+    require(http["path"] == "/healthz" and http["port"] == 10254 and http.get("scheme", "HTTP") == "HTTP"
+            and ip in c.inventory(), "Ingress 健康检查地址不匹配")
+
+    def warnings():
+        return sum(e.get("count") or 1 for e in items("events", "-n", ns, "--field-selector", "type=Warning")
+                   if e["involvedObject"].get("uid") == uid)
+
+    before = warnings()
+    elapsed = []
+    for i in range(13):
+        if i:
+            time.sleep(10)
+        code, seconds = read("curl", "-q", "-sS", "--noproxy", "*", "--max-time",
+                             str(probe.get("timeoutSeconds", 1)), "-o", "/dev/null",
+                             "-w", "%{http_code} %{time_total}", f"http://{ip}:10254/healthz").split()
+        current = c.get("-n", ns, "pod", name)
+        require(code == "200" and current["metadata"]["uid"] == uid
+                and all(s["ready"] for s in current["status"]["containerStatuses"]),
+                "Ingress 探针异常或控制器已变化")
+        elapsed.append(float(seconds) * 1000)
+        print("Ingress healthz", i + 1, code, "ms", round(elapsed[-1], 3), flush=True)
+    require(warnings() == before, "Ingress 就绪探针复查出现新告警，请检查 Controller 事件")
+    return {"Ingress 连续复查": f"13/13 通过，最长 {max(elapsed):.3f} ms，期间没有新增告警"}
 
 
 def health(master, uid):
@@ -2956,9 +3304,9 @@ def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=F
     name = target["name"]
     print("集群 UID", uid, "目标 Worker", address, name, "Node UID", target["uid"], flush=True)
     require(not c.get("node", name)["spec"].get("unschedulable"), "节点已被其他操作封锁")
-    require(KEY.is_file() and KEY.resolve() == KEY and KEY.stat().st_mode & 0o077 == 0 and
-            re.search(r"^\s+gitVersion: 5\.1\.1$", read("sealos", "version"), re.M),
-            "需要原部署密钥及 Sealos 5.1.1")
+    require(KEY.is_file() and KEY.resolve() == KEY and KEY.stat().st_mode & 0o077 == 0,
+            "需要原部署密钥")
+    c.host.check_sealos_cli(read("sealos", "version"))
     pods = scope(target)
     c.verify(master)
     folder = read(*c.ssh(address, ["mktemp", "-d", "/var/tmp/sealos-join.XXXXXXXXXX"]))
@@ -2991,7 +3339,7 @@ def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=F
         call(job, "recheck")
         record(job)
         with tempfile.TemporaryFile() as confirm:
-            # Sealos 5.1.1 prompts for the verified first master hostname.
+            # Only answer the prompt for the verified first master hostname.
             confirm.write((nodes[master]["name"] + "\n").encode("ascii"))
             confirm.seek(0)
             run(*cmd, stdin=confirm, sealos_log=True)
@@ -3003,6 +3351,581 @@ def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=F
                 c.kube("uncordon", name)
             c.cleanup([{"ip": address, "stage": folder}])
     finish(job)
+''',
+    'roundtrip.py': r'''#!/usr/bin/env python3
+"""仅供双节点测试集群。核对身份和两端主机条件后，使用本地完整包或 GitHub Release 重建并验收。"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import re
+import secrets
+import shutil
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+import time
+
+import acceptance as checks
+import cluster as c
+import k9s_tool
+import offline as host
+import rejoin
+import profiles
+from offline import NFS_DEB, NFS_SHA, digest, require
+
+SCRIPTS = Path(__file__).resolve().parent
+ARCHIVE = "sealos-kit-amd64.tar"
+STAGES = ["preflight", "hosts", "download", "integrity", "prepare", "plan", "isolate", "remove-worker",
+          "reinstall", "add-worker", "verify", "components", "nfs", "health", "cleanup"]
+
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def atomic(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8",
+                                     delete=False) as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+class Report:
+    def __init__(self, run, args, stages=STAGES, title="离线重装验收"):
+        self.order, self.title = stages, title
+        self.run = run.resolve()
+        self.data = {"version": args.version, "sha256": args.sha256, "master": args.master_ip,
+                     "worker": args.worker_ip, "start": now(), "result": "RUNNING", "stages": {},
+                     "details": {"任务目录": str(self.run), "标准输入": "/dev/null"}}
+        self.save()
+
+    def save(self):
+        d = self.data
+        lines = [f"# {d['version']} {self.title}", "",
+                 f"**{d['result']}**　{d['start']} 至 {d.get('end', '执行中')}", "",
+                 f"Master {d['master']}　Worker {d['worker']}", "",
+                 f"预期 SHA256　`{d['sha256']}`", "",
+                 "| 阶段 | 结果 | 退出码 | 耗时（秒） | 开始时间 |",
+                 "| --- | --- | ---: | ---: | --- |"]
+        for name in self.order:
+            stage = d["stages"].get(name, {})
+            lines.append(f"| {name} | {stage.get('result', '未执行')} | {stage.get('code', '')} "
+                         f"| {stage.get('seconds', '')} | {stage.get('start', '')} |")
+            if stage.get("error"):
+                lines.append(f"| {name} 错误 | {stage['error']} | | | |")
+        lines += ["", "## 验收记录", ""]
+        lines.extend(f"- **{k}**　{v}" for k, v in d["details"].items())
+        lines.extend(["", "详细日志与状态文件按阶段保存在任务目录。请勿重复执行已完成的破坏性操作。", ""])
+        atomic(self.run / "report.md", "\n".join(lines))
+        atomic(self.run / "state.json", json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+
+    def stage(self, name, fn):
+        stages = self.data["stages"]
+        require(name in self.order and name not in stages, "未知阶段或重复执行同一阶段")
+        if name != "cleanup":
+            require(all(stages.get(dep, {}).get("result") == "PASS"
+                        for dep in self.order[:self.order.index(name)]), f"{name} 前置步骤尚未成功")
+        stage = stages[name] = {"start": now(), "result": "RUNNING"}
+        self.save()
+        start = time.monotonic()
+        print(now(), "START", name, flush=True)
+        try:
+            values = fn()
+            if values:
+                self.data["details"].update(values)
+            stage.update(result="PASS", code=0)
+        except BaseException as exc:
+            error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            if getattr(exc, "api_operation", None):
+                error = f"{error} kubectl {exc.api_operation}，尝试 {exc.api_attempts} 次"
+            stage.update(result="FAIL", code=getattr(exc, "returncode", 1), error=error[:200])
+            raise
+        finally:
+            stage.update(end=now(), seconds=round(time.monotonic() - start, 2))
+            self.save()
+            print(now(), name, stage["result"], stage["code"], flush=True)
+
+
+def copy_local(source, target, limit):
+    """Pin the opened regular file. Never modify the original or follow a link."""
+    source = source.absolute()
+    require(source.resolve() == source and source.is_file(), f"本地文件缺失或路径含链接 {source}")
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as src:
+        info = os.fstat(src.fileno())
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, f"本地文件类型或大小异常 {source}")
+        with target.open("xb") as out:
+            remaining = info.st_size
+            while remaining:
+                data = src.read(min(remaining, 1024 * 1024))
+                require(data, "本地文件被截断")
+                out.write(data)
+                remaining -= len(data)
+            require(not src.read(1), "本地文件长度发生变化")
+
+
+def unpack(folder, sha):
+    source = folder / ARCHIVE
+    sidecar = folder / (ARCHIVE + ".sha256")
+    require(sidecar.read_text().split() == [sha, ARCHIVE] and digest(source) == sha,
+            "离线包与锁定摘要、校验文件不一致")
+    kit = folder / "sealos-kit"
+    require(not os.path.lexists(kit), "不能复用已有解包目录")
+    files = {}
+    with tarfile.open(source, "r:") as tar:
+        for entry in tar:
+            p = Path(entry.name)
+            require(p.parts and p.parts[0] == "sealos-kit" and ".." not in p.parts
+                    and (entry.isfile() or entry.isdir()), "离线包包含不安全的路径或链接")
+            dest = folder / p
+            if entry.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(entry) as src, dest.open("xb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            files[str(dest.relative_to(kit))] = digest(dest)
+    legacy = {"scripts/cluster.py", "scripts/rejoin.py", "scripts/storage_check.py",
+              "scripts/offline.py", "scripts/k9s_tool.py"}
+    require("k8s.py" in files or legacy <= files.keys(), "需要单文件版或兼容完整包")
+    host.verify_files(kit / "sealos-k8s-offline")
+    host.verify_files(kit / "host-packages", host=True)
+    for profile in (kit / "host-profiles").glob("*/host-packages"):
+        host.verify_files(profile, host=True)
+    k9s_tool.check_archive(kit / "tools" / k9s_tool.FILENAME)
+    if "tools/" + NFS_DEB in files:
+        require(files["tools/" + NFS_DEB] == NFS_SHA, "内置 NFS 验收工具摘要错误")
+    return files
+
+
+def network_result(text, count, ui=False):
+    ok = len(re.findall(r"^HTTPS? 200 ", text, re.M))
+    require(ok == count, f"实际成功请求 {ok}/{count}")
+    if ui:
+        require("K9s 只读终端已核对 nodes 2" in text, "K9s 节点视图未通过")
+        match = re.search(r"K9s 只读终端已核对 pods (\d+)", text)
+        require(match and int(match[1]) > 0, "K9s Pod 视图未通过")
+        return {"K9s " + k9s_tool.VERSION: f"实际只读视图 2 节点，{match[1]} Pod",
+                "独立网络验收": f"{ok}/{count}，Pod、DNS、Ingress 及 NodePort HTTP/HTTPS"}
+    return f"{ok}/{count}"
+
+
+class Workflow:
+    def __init__(self, a, report):
+        self.a, self.report = a, report
+        self.root = report.run
+        self.kit = self.root / "sealos-kit"
+        self.tag = "kitproof" + secrets.token_hex(6)
+        self.guards = []
+        self.master, self.worker = a.master_ip, a.worker_ip
+        self.pkg = self.root / "fixture.deb"
+
+    def command(self, name, argv, cwd=None):
+        with (self.root / (name + ".log")).open("xb") as log:
+            sp.run(argv, cwd=cwd or (self.kit if self.kit.is_dir() else self.root), stdin=sp.DEVNULL, stdout=log,
+                   stderr=sp.STDOUT, check=True, umask=0o022)
+        return (self.root / (name + ".log")).read_text(errors="replace")
+
+    def cli(self, action, *args):
+        script = self.kit / "k8s.py"
+        if not script.is_file():
+            script = self.kit / "scripts/cluster.py"
+        return [sys.executable, "-B", "-u", str(script), action,
+                "--master-ip", self.master, *args]
+
+    def preflight(self):
+        self.before = checks.preflight(self.a)
+        self.old_ca = digest(Path(c.CA))
+        self.old_key = checks.key_state(self.worker)
+        require(shutil.disk_usage(self.root).free > 5 * 1024**3, "离线包工作区至少需要 5 GiB 空闲")
+        return {"原集群 UID": self.a.expect_cluster_uid, "原 Worker UID": self.a.expect_node_uid,
+                "原 Master UID": self.before[self.master]["uid"],
+                "原 CA 文件 SHA256": self.old_ca, "初检": "两节点身份一致，无业务工作负载或卷"}
+
+    def hosts(self, recheck=False):
+        """Do not mistake active Kubernetes listeners for fresh-host conflicts."""
+        with (self.root / "hosts.log").open("a" if recheck else "x") as log:
+            master = c.check_host(self.master, "reinstall", live=True, log=log)
+            size = 0
+            if recheck:
+                # The worker receives the base artifacts and its own OS profile.
+                size = sum(p.stat().st_size for p in (self.kit / "sealos-k8s-offline").rglob("*")
+                           if p.is_file())
+                size += sum((self.worker_root / name).stat().st_size for name in self.worker_deps)
+                size += (self.kit / ("k8s.py" if "k8s.py" in self.files else "scripts/offline.py")).stat().st_size
+            worker = c.check_host(self.worker, "worker", live=True, remote_host=True,
+                                  stage_bytes=size, log=log)
+            return {"Master 部署条件": master, "Worker 部署条件": worker}
+
+    def download(self):
+        if self.a.archive:
+            src = self.a.archive
+            target = self.root / ARCHIVE
+            side = Path(str(src) + ".sha256")
+            checksum = self.root / (ARCHIVE + ".sha256")
+            with (self.root / "download.log").open("x") as log:
+                print("来源 本地完整离线包", src, file=log, flush=True)
+                copy_local(side, checksum, 1024)
+                require(checksum.read_text("ascii").split() == [self.a.sha256, src.name],
+                        "本地校验文件与可信 SHA256 或文件名不符")
+                copy_local(src, target, 2**31)
+                require(digest(target) == self.a.sha256, "本地完整包 SHA256 不符")
+                if src.name != ARCHIVE:
+                    checksum.write_text(f"{self.a.sha256}  {ARCHIVE}\n")
+                size = target.stat().st_size
+                print(ARCHIVE, size, "SHA256 OK", self.a.sha256, file=log)
+            return {"包来源": f"本地完整离线包 {src}，{size} 字节，校验文件及可信摘要一致",
+                    "联网下载": "未调用 GitHub 或在线软件源"}
+        fetch = [host.ENTRY, "download"] if host.ENTRY else [SCRIPTS / "fetch-kit.py"]
+        output = self.command("download", [sys.executable, "-B", "-u", *fetch,
+                                           "--version", self.a.version, "--sha256", self.a.sha256,
+                                           "--jobs", str(self.a.jobs)])
+        return {"下载": next(line for line in reversed(output.splitlines()) if line.startswith("来源 ")),
+                "入口自动切换次数": output.count("自动切换到")}
+
+    def integrity(self):
+        self.files = unpack(self.root, self.a.sha256)
+        if self.a.archive:
+            require("k8s.py" in self.files, "本地重装需要包含 k8s.py 的完整包")
+            if host.ENTRY:
+                require(self.files["k8s.py"] == digest(host.ENTRY), "外部入口与完整包中的 k8s.py 不一致")
+            self.report.data["details"]["单文件 SHA256"] = self.files["k8s.py"]
+        atomic(self.root / "manifest.json", json.dumps(self.files, indent=2))
+        return {"归档校验": f"SHA256 匹配，{(self.root / ARCHIVE).stat().st_size} 字节，"
+                           f"{len(self.files)} 个文件，系统依赖、原始镜像清单及 K9s 已核验"}
+
+    def guard_ssh(self, ip, cmd, action):
+        result = c.ssh(ip, cmd)
+        if (rejoin.location(ip) / "identity").is_file() and action == "off":
+            result[result.index("-i") + 1] = str(rejoin.location(ip) / "identity")
+        return result
+
+    def guard(self, ip, action):
+        script = host.resource("egress-check.sh")
+        if self.a.archive and action != "off":
+            action += "-local"
+        cmd = ["bash", "-s", "--", action, self.tag]
+        if ip != self.master:
+            cmd = self.guard_ssh(ip, cmd, action)
+        with (self.root / "egress.log").open("a") as out:
+            print(now(), action, ip, self.tag, file=out, flush=True)
+            try:
+                sp.run(cmd, input=script, text=True, stdout=out, stderr=sp.STDOUT, timeout=35, check=True)
+            except sp.CalledProcessError:
+                if action != "off" or ip == self.master or not host.KEY.is_file():
+                    raise
+                sp.run(c.ssh(ip, ["bash", "-s", "--", action, self.tag]), input=script,
+                       text=True, stdout=out, stderr=sp.STDOUT, timeout=35, check=True)
+
+    def fetch_fixture(self):
+        require(not self.a.archive, "本地模式禁止联网获取工具")
+        # Keep the run directory private. Drop privileges before invoking APT.
+        apt = pwd.getpwnam("_apt")
+        with tempfile.TemporaryDirectory(prefix="sealos-nfs-deb-", dir="/var/tmp") as tmp:
+            os.chown(tmp, apt.pw_uid, apt.pw_gid)
+            with (self.root / "nfs-download.log").open("xb") as log:
+                sp.run(["apt-get", "-o", "Acquire::Retries=3", "-o", "Acquire::http::Timeout=20",
+                        "download", "nfs-kernel-server=1:2.6.1-1ubuntu1.2"], cwd=tmp,
+                       stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT, check=True,
+                       user=apt.pw_uid, group=apt.pw_gid, extra_groups=[], umask=0o077)
+            packages = list(Path(tmp).glob("nfs-kernel-server*amd64.deb"))
+            require(len(packages) == 1, "找不到指定的 NFS 验收软件包")
+            fd = os.open(packages[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as src, self.pkg.open("xb") as dst:
+                info = os.fstat(fd)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == apt.pw_uid
+                        and info.st_nlink == 1, "NFS 验收工具来源不可信")
+                dst.write(src.read(2 * 1024 * 1024))
+
+    def stage_fixture(self):
+        source = self.a.nfs_deb or self.kit / "tools" / NFS_DEB
+        if not self.a.archive and not self.a.nfs_deb and not (self.kit / "k8s.py").exists() and not source.exists():
+            # Only the legacy, online Release workflow may fetch a missing v1.4.0 fixture.
+            self.fetch_fixture()
+            origin = "旧版联网备料"
+        else:
+            require(source.is_file(), "缺少 NFS 验收工具，需重新构建完整包或提供 --nfs-deb")
+            copy_local(source, self.pkg, 2 * 1024 * 1024)
+            origin = "本地指定" if self.a.nfs_deb else "完整包内置"
+        require(digest(self.pkg) == NFS_SHA, "NFS 验收工具摘要错误")
+        print("NFS 验收工具", origin, NFS_SHA, flush=True)
+        return {"NFS 验收工具": f"{origin} {NFS_DEB}，SHA256 {NFS_SHA}，仅临时解包",
+                "存储环境": "隔离网络、回环 NFSv4.1、SSH 反向转发"}
+
+    def prepare(self):
+        identify = ["sh", "-ec", '. /etc/os-release; printf "%s\\n" "$ID" "$VERSION_ID" "$(uname -m)"']
+        master = host.read(*identify)
+        worker = checks.remote(self.worker, *identify)
+        require(profiles.select(self.kit, master)[0] == self.kit, "主机系统与默认依赖不匹配")
+        self.worker_root, self.worker_deps = profiles.select(self.kit, worker)
+        self.report.data["details"]["系统依赖"] = f"{profiles.profile(master)} / {profiles.profile(worker)}"
+        if self.a.isolate and not self.guards:
+            for ip in (self.master, self.worker):
+                self.guard(ip, "check")
+        if self.a.nfs_server:
+            return {"存储环境": "使用指定 NFSv4.1 测试共享"}
+        require(all(shutil.which(n) for n in ("dpkg-deb", "unshare", "socat", "ss", "mountpoint")),
+                "隔离 NFS 测试所需工具不全")
+        host.run("bash", "-ec", checks.PORT_CHECK)
+        host.run("unshare", "--mount", "--net", "true")
+        checks.remote(self.worker, "bash", "-ec", checks.PORT_CHECK +
+                      "\n/usr/sbin/sshd -T | grep -Ex 'gatewayports (no|clientspecified)'")
+        return self.stage_fixture()
+
+    def plan(self):
+        require(checks.preflight(self.a) == self.before, "备料期间集群发生变化")
+        self.hosts(recheck=True)
+        self.removal = self.cli("remove-worker", "--ip", self.worker, "--prepare-rejoin")
+        result = self.command("plan", [*self.removal, "--plan"])
+        require(self.a.expect_node_uid in result and "已核实重加目标" in result, "移除预演未通过")
+        return {"清理前复检": "两端主机条件与 Worker 暂存空间已再次核对"}
+
+    def enable_guards(self):
+        for ip in (self.master, self.worker):
+            self.guards.append(ip)
+            self.guard(ip, "on")
+            self.guard(ip, "probe")
+
+    def start_offline(self):
+        # Validate the exact targets before changing even a temporary network rule.
+        checks.preflight(self.a)
+        for ip in (self.master, self.worker):
+            self.guard(ip, "check")
+        self.enable_guards()
+        self.report.data["details"]["隔离开始"] = now()
+        print(now(), "双机公网隔离已验证，即将开始第 1 阶段", flush=True)
+
+    def isolate(self):
+        if not self.a.isolate:
+            return {"出口": "未限制公网出口"}
+        if self.a.archive:
+            require(self.guards == [self.master, self.worker], "双机隔离未建立")
+            for ip in self.guards:
+                self.guard(ip, "probe")
+            return {"出口": "本地模式，第 1 阶段前已限制两端公网出口，移除前复测通过"}
+        self.enable_guards()
+        return {"出口": "两端公网 HTTPS 探测被拒绝，保留内网与管理连接"}
+
+    def remove(self):
+        require(checks.preflight(self.a) == self.before, "移除前集群身份变化")
+        output = self.command("remove-worker", [*self.removal, "--expect-node-uid", self.a.expect_node_uid])
+        checks.removed(self.a, self.before[self.master]["uid"])
+        summary = next((s for s in output.splitlines() if s.startswith("已清理 lvscare ")), None)
+        if self.a.archive:
+            require(summary, "未记录 lvscare 日志清理结果")
+        if summary:
+            self.report.data["details"]["Worker 历史日志"] = summary
+        return {"移除后": "仅剩原 Master，Worker 运行时已停止，限时凭据实测可用"}
+
+    def reinstall(self):
+        checks.removed(self.a, self.before[self.master]["uid"])
+        text = self.command("reinstall", self.cli("reinstall", "--expect-cluster-uid",
+                                                   self.a.expect_cluster_uid))
+        self.uid, nodes = c.guard(self.master)
+        ca = digest(Path(c.CA))
+        require(list(nodes) == [self.master] and self.uid != self.a.expect_cluster_uid
+                and ca != self.old_ca and "reset 完成，主机已通过空环境检查" in text,
+                "重装未通过空环境、身份或 CA 轮换核验")
+        return {"新集群 UID": self.uid, "新 CA 文件 SHA256": ca, "空环境检查": "通过",
+                "单节点请求": network_result(text, 6)}
+
+    def add(self):
+        text = self.command("add-worker", self.cli("add-worker", "--ips", self.worker))
+        require("离线镜像已核验，允许 kubelet 启动" in text, "缺少 Worker 镜像放行记录")
+        nodes = checks.rejoined(self.a, self.uid, self.old_key, self.before)
+        return {"新 Master UID": nodes[self.master]["uid"], "新 Worker UID": nodes[self.worker]["uid"],
+                "SSH": "新密钥登录通过，旧授权及临时凭据已回收，其他授权不变",
+                "扩容双向请求": network_result(text, 12),
+                "ctr/crictl 退避次数": text.count("正在写入，等待后重试"),
+                "镜像启动顺序": "校验完成后放行"}
+
+    def verify(self):
+        text = self.command("verify", self.cli("verify", "--smoke", "--k9s-ui"))
+        return network_result(text, 18, ui=True)
+
+    def nfs(self):
+        require(c.guard(self.master)[0] == self.uid, "NFS 验收前集群身份变化")
+        cmd = self.cli("verify")
+        if self.a.nfs_server:
+            text = self.command("nfs", [*cmd, "--nfs-server", self.a.nfs_server,
+                                       "--nfs-share", self.a.nfs_share])
+        else:
+            with tempfile.TemporaryDirectory(prefix="kit-nfs-", dir="/var/tmp") as tmp:
+                script = Path(tmp) / "nfs-fixture.sh"
+                script.write_text(host.resource("nfs-fixture.sh"))
+                text = self.command("nfs", ["bash", script, self.worker,
+                                            self.pkg, *cmd], tmp)
+        require(all(t in text for t in ("NFS CSI writer ", "NFS CSI reader-0 ",
+                                        "NFS CSI 动态供给、重新挂载和回收通过")), "存储读写证据不完整")
+        checks.scope()
+        return {"NFS CSI": "32 MiB RWX，动态供给、Master 写入、Worker 重挂读取、回收通过"}
+
+    def health(self):
+        if self.a.isolate:
+            for ip in self.guards:
+                self.guard(ip, "probe")
+        require(self.files == {str(p.relative_to(self.kit)): digest(p)
+                               for p in self.kit.rglob("*") if p.is_file()}, "运行目录内容变化")
+        result = checks.health(self.master, self.uid)
+        if self.a.archive:
+            name = "kube-sealos-lvscare-" + self.before[self.worker]["name"]
+            pod = c.get("-n", "kube-system", "pod", name)
+            statuses = pod["status"]["containerStatuses"]
+            require(len(statuses) == 1 and statuses[0]["ready"] and statuses[0]["restartCount"] == 0,
+                    "新 Worker 的 lvscare 未就绪或重启计数非零")
+            result["lvscare"] = "Ready，重启计数 0"
+        return result
+
+    def cleanup(self):
+        self.pkg.unlink(missing_ok=True)
+        return {"清理": "临时测试工具已清理"}
+
+    def restore_guards(self):
+        failed = []
+        for ip in reversed(self.guards):
+            try:
+                self.guard(ip, "off")
+            except Exception:
+                failed.append(ip)
+        require(not failed, "临时出口限制未确认撤销 " + ",".join(failed))
+        if self.guards:
+            self.report.data["details"]["出口恢复"] = now() + " 已撤销本轮网络规则及定时器"
+
+    def finish_offline(self):
+        if not self.a.archive or not self.a.isolate:
+            return
+        if self.report.data["stages"].get("health"):
+            for ip in self.guards:
+                self.guard(ip, "probe")
+            self.report.data["details"]["隔离终检"] = now() + " 第 15 阶段后双机仍阻断公网"
+            print(now(), "第 15 阶段后双机公网隔离复测通过", flush=True)
+
+    def begin(self):
+        if self.a.archive and self.a.isolate:
+            self.start_offline()
+
+    def run(self):
+        self.execute([self.preflight, self.hosts, self.download, self.integrity, self.prepare,
+                      self.plan, self.isolate, self.remove, self.reinstall, self.add, self.verify,
+                      lambda: checks.components(self.master, self.worker, self.kit / "sealos-k8s-offline"),
+                      self.nfs, self.health])
+
+    def execute(self, actions):
+        stage = self.report.stage
+        try:
+            try:
+                order = self.report.order
+                require(order[-1] == "cleanup" and len(actions) == len(order) - 1, "阶段与执行程序不匹配")
+                try:
+                    self.begin()
+                except BaseException as exc:
+                    # Keep the complete offline window outside the numbered steps,
+                    # but still leave a specific preflight failure in the report.
+                    def failed(error=exc):
+                        raise error
+                    stage(order[0], failed)
+                for name, fn in zip(order, actions):
+                    stage(name, fn)
+            finally:
+                try:
+                    stage("cleanup", self.cleanup)
+                    self.finish_offline()
+                finally:
+                    self.restore_guards()
+        except BaseException as exc:
+            self.report.data["details"]["任务失败"] = str(exc)[:200] if isinstance(exc, RuntimeError) else type(exc).__name__
+            self.report.data["result"] = "FAIL"
+            raise
+        else:
+            self.report.data["result"] = "PASS"
+        finally:
+            self.report.data["details"]["主进程只读 API 重试次数"] = c.API_RETRIES
+            self.report.data["end"] = now()
+            self.report.save()
+            print("验收报告", self.root / "report.md", flush=True)
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--master-ip", required=True, type=host.ipv4)
+    parser.add_argument("--worker-ip", required=True, type=host.ipv4)
+    parser.add_argument("--expect-cluster-uid", required=True, help="即将销毁的 kube-system UID")
+    parser.add_argument("--expect-node-uid", required=True, help="即将移除的 Worker UID")
+    origin = parser.add_mutually_exclusive_group(required=True)
+    origin.add_argument("--version", help="联网获取指定 GitHub Release，格式 vX.Y.Z")
+    origin.add_argument("--archive", type=Path, help="本地完整离线包，旁边须有同名 .sha256，禁止联网回退")
+    parser.add_argument("--sha256", required=True, help="从可信来源获取的完整包 SHA256")
+    parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--run-dir", type=Path, help="新建的任务目录，默认位于 /opt/sealos-release")
+    parser.add_argument("--isolate", action="store_true", help="限制两端公网出口。本地包覆盖全部 15 阶段，联网包在下载后限制")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--test-nfs", action="store_true", help="启用一次性本机隔离 NFS 服务")
+    mode.add_argument("--nfs-server", type=host.ipv4, help="现有专用测试 NFSv4.1 地址")
+    parser.add_argument("--nfs-share")
+    parser.add_argument("--nfs-deb", type=Path, help="预置的临时 NFS 工具 deb，仅限 --test-nfs")
+    a = parser.parse_args(argv)
+    for uid in (a.expect_cluster_uid, a.expect_node_uid):
+        require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid), "UID 格式错误")
+    require(a.master_ip != a.worker_ip and a.expect_cluster_uid != a.expect_node_uid, "目标不能重复")
+    if a.archive:
+        a.archive = Path(os.path.abspath(a.archive))
+        require(re.fullmatch(r"[A-Za-z0-9._-]+\.tar", a.archive.name), "本地完整包文件名无效")
+        a.version = "local-" + a.sha256[:12]
+    elif not re.fullmatch(r"v\d+\.\d+\.\d+", a.version):
+        raise RuntimeError("版本不合法")
+    require(re.fullmatch("[a-f0-9]{64}", a.sha256)
+            and 1 <= a.jobs <= 64, "版本、SHA256 或并发数不合法")
+    if a.nfs_server:
+        require(not a.nfs_deb and re.fullmatch(r"/[A-Za-z0-9._/-]*", a.nfs_share or "")
+                and ".." not in Path(a.nfs_share).parts, "需要有效的 --nfs-share 共享路径")
+    else:
+        require(a.nfs_share is None, "--test-nfs 不接受 --nfs-share")
+    return a
+
+
+def launch(a, workflow=Workflow, stages=STAGES, title="离线重装验收"):
+    host.linux()
+    os.environ.update(PYTHONDONTWRITEBYTECODE="1", DEBIAN_FRONTEND="noninteractive")
+    os.umask(0o077)
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), 0)
+    with open("/run/sealos-roundtrip.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = a.run_dir or Path("/opt/sealos-release") / ("run-" + secrets.token_hex(8))
+        require(path.is_absolute() and path.resolve() == path and not os.path.lexists(path),
+                "任务目录必须是全新的绝对路径，不能包含链接")
+        for parent in path.parents:
+            if parent.exists():
+                require(parent.stat().st_uid == 0 and not parent.stat().st_mode & 0o022,
+                        "请使用仅 root 可写的父目录")
+        for tree in (*c.reset.TREES, host.STATE, host.KEY.parent):
+            require(tree not in path.parents and tree != path and tree not in SCRIPTS.parents,
+                    "任务目录和入口脚本须在集群清理范围外")
+        path.mkdir(mode=0o700, parents=True)
+        print("任务目录", path, flush=True)
+        report = Report(path, a, stages, title)
+        workflow(a, report).run()
+
+
+def main():
+    launch(arguments())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print("未通过", str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__,
+              file=sys.stderr)
+        sys.exit(1)
 ''',
     'worker.py': r'''"""Host-side checks for removing one dedicated Worker, never a control plane."""
 import json
@@ -3386,566 +4309,417 @@ if __name__ == "__main__":
     except (OSError, RuntimeError, ValueError, KeyError, HTTPException) as exc:
         parser.exit(1, f"下载失败 {exc if isinstance(exc, RuntimeError) else type(exc).__name__}\n")
 ''',
-    'roundtrip.py': r'''#!/usr/bin/env python3
-"""仅供双节点测试集群。核对身份和两端主机条件后，使用本地完整包或 GitHub Release 重建并验收。"""
+    'fresh.py': r'''"""双节点新机预检、离线首装与验收。在 Ubuntu Master 上运行，已有集群将被拒绝。"""
 import argparse
-import datetime as dt
-import fcntl
 import json
 import os
 from pathlib import Path
-import pwd
-import stat
 import re
-import secrets
 import shutil
 import subprocess as sp
 import sys
-import tarfile
-import tempfile
-import time
 
 import acceptance as checks
+import access
 import cluster as c
-import k9s_tool
 import offline as host
-import rejoin
 import profiles
-from offline import NFS_DEB, NFS_SHA, digest, require
+import roundtrip as rt
+from offline import digest, read, require, run
 
-SCRIPTS = Path(__file__).resolve().parent
-ARCHIVE = "sealos-kit-amd64.tar"
-STAGES = ["preflight", "hosts", "download", "integrity", "prepare", "plan", "isolate", "remove-worker",
-          "reinstall", "add-worker", "verify", "components", "nfs", "health", "cleanup"]
-
-
-def now():
-    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def atomic(path, text):
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8",
-                                     delete=False) as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
-
-
-class Report:
-    def __init__(self, run, args):
-        self.run = run.resolve()
-        self.data = {"version": args.version, "sha256": args.sha256, "master": args.master_ip,
-                     "worker": args.worker_ip, "start": now(), "result": "RUNNING", "stages": {},
-                     "details": {"任务目录": str(self.run), "标准输入": "/dev/null"}}
-        self.save()
-
-    def save(self):
-        d = self.data
-        lines = [f"# {d['version']} 离线重装验收", "",
-                 f"**{d['result']}**　{d['start']} 至 {d.get('end', '执行中')}", "",
-                 f"Master {d['master']}　Worker {d['worker']}", "",
-                 f"预期 SHA256　`{d['sha256']}`", "",
-                 "| 阶段 | 结果 | 退出码 | 耗时（秒） | 开始时间 |",
-                 "| --- | --- | ---: | ---: | --- |"]
-        for name in STAGES:
-            stage = d["stages"].get(name, {})
-            lines.append(f"| {name} | {stage.get('result', '未执行')} | {stage.get('code', '')} "
-                         f"| {stage.get('seconds', '')} | {stage.get('start', '')} |")
-            if stage.get("error"):
-                lines.append(f"| {name} 错误 | {stage['error']} | | | |")
-        lines += ["", "## 验收记录", ""]
-        lines.extend(f"- **{k}**　{v}" for k, v in d["details"].items())
-        lines.extend(["", "详细日志与状态文件按阶段保存在任务目录。请勿重复执行已完成的破坏性操作。", ""])
-        atomic(self.run / "report.md", "\n".join(lines))
-        atomic(self.run / "state.json", json.dumps(d, indent=2, ensure_ascii=False) + "\n")
-
-    def stage(self, name, fn):
-        stages = self.data["stages"]
-        require(name not in stages, "拒绝重复执行同一阶段")
-        if name != "cleanup":
-            require(all(stages.get(dep, {}).get("result") == "PASS"
-                        for dep in STAGES[:STAGES.index(name)]), f"{name} 前置步骤尚未成功")
-        stage = stages[name] = {"start": now(), "result": "RUNNING"}
-        self.save()
-        start = time.monotonic()
-        print(now(), "START", name, flush=True)
-        try:
-            values = fn()
-            if values:
-                self.data["details"].update(values)
-            stage.update(result="PASS", code=0)
-        except BaseException as exc:
-            error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-            if getattr(exc, "api_operation", None):
-                error = f"{error} kubectl {exc.api_operation}，尝试 {exc.api_attempts} 次"
-            stage.update(result="FAIL", code=getattr(exc, "returncode", 1), error=error[:200])
-            raise
-        finally:
-            stage.update(end=now(), seconds=round(time.monotonic() - start, 2))
-            self.save()
-            print(now(), name, stage["result"], stage["code"], flush=True)
-
-
-def copy_local(source, target, limit):
-    """Pin the opened regular file. Never modify the original or follow a link."""
-    source = source.absolute()
-    require(source.resolve() == source and source.is_file(), f"本地文件缺失或路径含链接 {source}")
-    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as src:
-        info = os.fstat(src.fileno())
-        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, f"本地文件类型或大小异常 {source}")
-        with target.open("xb") as out:
-            remaining = info.st_size
-            while remaining:
-                data = src.read(min(remaining, 1024 * 1024))
-                require(data, "本地文件被截断")
-                out.write(data)
-                remaining -= len(data)
-            require(not src.read(1), "本地文件长度发生变化")
-
-
-def unpack(folder, sha):
-    source = folder / ARCHIVE
-    sidecar = folder / (ARCHIVE + ".sha256")
-    require(sidecar.read_text().split() == [sha, ARCHIVE] and digest(source) == sha,
-            "离线包与锁定摘要、校验文件不一致")
-    kit = folder / "sealos-kit"
-    require(not os.path.lexists(kit), "不能复用已有解包目录")
-    files = {}
-    with tarfile.open(source, "r:") as tar:
-        for entry in tar:
-            p = Path(entry.name)
-            require(p.parts and p.parts[0] == "sealos-kit" and ".." not in p.parts
-                    and (entry.isfile() or entry.isdir()), "离线包包含不安全的路径或链接")
-            dest = folder / p
-            if entry.isdir():
-                dest.mkdir(parents=True, exist_ok=True)
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with tar.extractfile(entry) as src, dest.open("xb") as dst:
-                shutil.copyfileobj(src, dst, 1024 * 1024)
-            files[str(dest.relative_to(kit))] = digest(dest)
-    legacy = {"scripts/cluster.py", "scripts/rejoin.py", "scripts/storage_check.py",
-              "scripts/offline.py", "scripts/k9s_tool.py"}
-    require("k8s.py" in files or legacy <= files.keys(), "需要单文件版或兼容完整包")
-    host.verify_files(kit / "sealos-k8s-offline")
-    host.verify_files(kit / "host-packages", host=True)
-    for profile in (kit / "host-profiles").glob("*/host-packages"):
-        host.verify_files(profile, host=True)
-    k9s_tool.check_archive(kit / "tools" / k9s_tool.FILENAME)
-    if "tools/" + NFS_DEB in files:
-        require(files["tools/" + NFS_DEB] == NFS_SHA, "内置 NFS 验收工具摘要错误")
-    return files
-
-
-def network_result(text, count, ui=False):
-    ok = len(re.findall(r"^HTTPS? 200 ", text, re.M))
-    require(ok == count, f"实际成功请求 {ok}/{count}")
-    if ui:
-        require("K9s 只读终端已核对 nodes 2" in text, "K9s 节点视图未通过")
-        match = re.search(r"K9s 只读终端已核对 pods (\d+)", text)
-        require(match and int(match[1]) > 0, "K9s Pod 视图未通过")
-        return {"K9s " + k9s_tool.VERSION: f"实际只读视图 2 节点，{match[1]} Pod",
-                "独立网络验收": f"{ok}/{count}，Pod、DNS、Ingress 及 NodePort HTTP/HTTPS"}
-    return f"{ok}/{count}"
-
-
-class Workflow:
-    def __init__(self, a, report):
-        self.a, self.report = a, report
-        self.root = report.run
-        self.kit = self.root / "sealos-kit"
-        self.tag = "kitproof" + secrets.token_hex(6)
-        self.guards = []
-        self.master, self.worker = a.master_ip, a.worker_ip
-        self.pkg = self.root / "fixture.deb"
-
-    def command(self, name, argv, cwd=None):
-        with (self.root / (name + ".log")).open("xb") as log:
-            sp.run(argv, cwd=cwd or (self.kit if self.kit.is_dir() else self.root), stdin=sp.DEVNULL, stdout=log,
-                   stderr=sp.STDOUT, check=True, umask=0o022)
-        return (self.root / (name + ".log")).read_text(errors="replace")
-
-    def cli(self, action, *args):
-        script = self.kit / "k8s.py"
-        if not script.is_file():
-            script = self.kit / "scripts/cluster.py"
-        return [sys.executable, "-B", "-u", str(script), action,
-                "--master-ip", self.master, *args]
-
-    def preflight(self):
-        self.before = checks.preflight(self.a)
-        self.old_ca = digest(Path(c.CA))
-        self.old_key = checks.key_state(self.worker)
-        require(shutil.disk_usage(self.root).free > 5 * 1024**3, "离线包工作区至少需要 5 GiB 空闲")
-        return {"原集群 UID": self.a.expect_cluster_uid, "原 Worker UID": self.a.expect_node_uid,
-                "原 Master UID": self.before[self.master]["uid"],
-                "原 CA 文件 SHA256": self.old_ca, "初检": "两节点身份一致，无业务工作负载或卷"}
-
-    def hosts(self, recheck=False):
-        """Do not mistake active Kubernetes listeners for fresh-host conflicts."""
-        with (self.root / "hosts.log").open("a" if recheck else "x") as log:
-            master = c.check_host(self.master, "reinstall", live=True, log=log)
-            size = 0
-            if recheck:
-                # The worker receives the base artifacts and its own OS profile.
-                size = sum(p.stat().st_size for p in (self.kit / "sealos-k8s-offline").rglob("*")
-                           if p.is_file())
-                size += sum((self.worker_root / name).stat().st_size for name in self.worker_deps)
-                size += (self.kit / ("k8s.py" if "k8s.py" in self.files else "scripts/offline.py")).stat().st_size
-            worker = c.check_host(self.worker, "worker", live=True, remote_host=True,
-                                  stage_bytes=size, log=log)
-            return {"Master 部署条件": master, "Worker 部署条件": worker}
-
-    def download(self):
-        if self.a.archive:
-            src = self.a.archive
-            target = self.root / ARCHIVE
-            side = Path(str(src) + ".sha256")
-            checksum = self.root / (ARCHIVE + ".sha256")
-            with (self.root / "download.log").open("x") as log:
-                print("来源 本地完整离线包", src, file=log, flush=True)
-                copy_local(side, checksum, 1024)
-                require(checksum.read_text("ascii").split() == [self.a.sha256, src.name],
-                        "本地校验文件与可信 SHA256 或文件名不符")
-                copy_local(src, target, 2**31)
-                require(digest(target) == self.a.sha256, "本地完整包 SHA256 不符")
-                if src.name != ARCHIVE:
-                    checksum.write_text(f"{self.a.sha256}  {ARCHIVE}\n")
-                size = target.stat().st_size
-                print(ARCHIVE, size, "SHA256 OK", self.a.sha256, file=log)
-            return {"包来源": f"本地完整离线包 {src}，{size} 字节，校验文件及可信摘要一致",
-                    "联网下载": "未调用 GitHub 或在线软件源"}
-        fetch = [host.ENTRY, "download"] if host.ENTRY else [SCRIPTS / "fetch-kit.py"]
-        output = self.command("download", [sys.executable, "-B", "-u", *fetch,
-                                           "--version", self.a.version, "--sha256", self.a.sha256,
-                                           "--jobs", str(self.a.jobs)])
-        return {"下载": next(line for line in reversed(output.splitlines()) if line.startswith("来源 ")),
-                "入口自动切换次数": output.count("自动切换到")}
-
-    def integrity(self):
-        self.files = unpack(self.root, self.a.sha256)
-        if self.a.archive:
-            require("k8s.py" in self.files, "本地重装需要包含 k8s.py 的完整包")
-            if host.ENTRY:
-                require(self.files["k8s.py"] == digest(host.ENTRY), "外部入口与完整包中的 k8s.py 不一致")
-            self.report.data["details"]["单文件 SHA256"] = self.files["k8s.py"]
-        atomic(self.root / "manifest.json", json.dumps(self.files, indent=2))
-        return {"归档校验": f"SHA256 匹配，{(self.root / ARCHIVE).stat().st_size} 字节，"
-                           f"{len(self.files)} 个文件，系统依赖、原始镜像清单及 K9s 已核验"}
-
-    def guard(self, ip, action):
-        script = host.resource("egress-check.sh")
-        if self.a.archive and action != "off":
-            action += "-local"
-        cmd = ["bash", "-s", "--", action, self.tag]
-        if ip != self.master:
-            cmd = c.ssh(ip, cmd)
-            if (rejoin.location(ip) / "identity").is_file() and action == "off":
-                cmd[cmd.index("-i") + 1] = str(rejoin.location(ip) / "identity")
-        with (self.root / "egress.log").open("a") as out:
-            print(now(), action, ip, self.tag, file=out, flush=True)
-            try:
-                sp.run(cmd, input=script, text=True, stdout=out, stderr=sp.STDOUT, timeout=35, check=True)
-            except sp.CalledProcessError:
-                if action != "off" or ip == self.master or not host.KEY.is_file():
-                    raise
-                sp.run(c.ssh(ip, ["bash", "-s", "--", action, self.tag]), input=script,
-                       text=True, stdout=out, stderr=sp.STDOUT, timeout=35, check=True)
-
-    def fetch_fixture(self):
-        require(not self.a.archive, "本地模式禁止联网获取工具")
-        # Keep the run directory private. Drop privileges before invoking APT.
-        apt = pwd.getpwnam("_apt")
-        with tempfile.TemporaryDirectory(prefix="sealos-nfs-deb-", dir="/var/tmp") as tmp:
-            os.chown(tmp, apt.pw_uid, apt.pw_gid)
-            with (self.root / "nfs-download.log").open("xb") as log:
-                sp.run(["apt-get", "-o", "Acquire::Retries=3", "-o", "Acquire::http::Timeout=20",
-                        "download", "nfs-kernel-server=1:2.6.1-1ubuntu1.2"], cwd=tmp,
-                       stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT, check=True,
-                       user=apt.pw_uid, group=apt.pw_gid, extra_groups=[], umask=0o077)
-            packages = list(Path(tmp).glob("nfs-kernel-server*amd64.deb"))
-            require(len(packages) == 1, "找不到指定的 NFS 验收软件包")
-            fd = os.open(packages[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as src, self.pkg.open("xb") as dst:
-                info = os.fstat(fd)
-                require(stat.S_ISREG(info.st_mode) and info.st_uid == apt.pw_uid
-                        and info.st_nlink == 1, "NFS 验收工具来源不可信")
-                dst.write(src.read(2 * 1024 * 1024))
-
-    def stage_fixture(self):
-        source = self.a.nfs_deb or self.kit / "tools" / NFS_DEB
-        if not self.a.archive and not self.a.nfs_deb and not (self.kit / "k8s.py").exists() and not source.exists():
-            # Only the legacy, online Release workflow may fetch a missing v1.4.0 fixture.
-            self.fetch_fixture()
-            origin = "旧版联网备料"
-        else:
-            require(source.is_file(), "缺少 NFS 验收工具，需重新构建完整包或提供 --nfs-deb")
-            copy_local(source, self.pkg, 2 * 1024 * 1024)
-            origin = "本地指定" if self.a.nfs_deb else "完整包内置"
-        require(digest(self.pkg) == NFS_SHA, "NFS 验收工具摘要错误")
-        print("NFS 验收工具", origin, NFS_SHA, flush=True)
-        return {"NFS 验收工具": f"{origin} {NFS_DEB}，SHA256 {NFS_SHA}，仅临时解包",
-                "存储环境": "隔离网络、回环 NFSv4.1、SSH 反向转发"}
-
-    def prepare(self):
-        identify = ["sh", "-ec", '. /etc/os-release; printf "%s\\n" "$ID" "$VERSION_ID" "$(uname -m)"']
-        master = host.read(*identify)
-        worker = checks.remote(self.worker, *identify)
-        require(profiles.select(self.kit, master)[0] == self.kit, "主机系统与默认依赖不匹配")
-        self.worker_root, self.worker_deps = profiles.select(self.kit, worker)
-        self.report.data["details"]["系统依赖"] = f"{profiles.profile(master)} / {profiles.profile(worker)}"
-        if self.a.isolate and not self.guards:
-            for ip in (self.master, self.worker):
-                self.guard(ip, "check")
-        if self.a.nfs_server:
-            return {"存储环境": "使用指定 NFSv4.1 测试共享"}
-        require(all(shutil.which(n) for n in ("dpkg-deb", "unshare", "socat", "ss", "mountpoint")),
-                "隔离 NFS 测试所需工具不全")
-        host.run("bash", "-ec", checks.PORT_CHECK)
-        host.run("unshare", "--mount", "--net", "true")
-        checks.remote(self.worker, "bash", "-ec", checks.PORT_CHECK +
-                      "\n/usr/sbin/sshd -T | grep -Ex 'gatewayports (no|clientspecified)'")
-        return self.stage_fixture()
-
-    def plan(self):
-        require(checks.preflight(self.a) == self.before, "备料期间集群发生变化")
-        self.hosts(recheck=True)
-        self.removal = self.cli("remove-worker", "--ip", self.worker, "--prepare-rejoin")
-        result = self.command("plan", [*self.removal, "--plan"])
-        require(self.a.expect_node_uid in result and "已核实重加目标" in result, "移除预演未通过")
-        return {"清理前复检": "两端主机条件与 Worker 暂存空间已再次核对"}
-
-    def enable_guards(self):
-        for ip in (self.master, self.worker):
-            self.guards.append(ip)
-            self.guard(ip, "on")
-            self.guard(ip, "probe")
-
-    def start_offline(self):
-        # Validate the exact targets before changing even a temporary network rule.
-        checks.preflight(self.a)
-        for ip in (self.master, self.worker):
-            self.guard(ip, "check")
-        self.enable_guards()
-        self.report.data["details"]["隔离开始"] = now()
-        print(now(), "双机公网隔离已验证，即将开始第 1 阶段", flush=True)
-
-    def isolate(self):
-        if not self.a.isolate:
-            return {"出口": "未限制公网出口"}
-        if self.a.archive:
-            require(self.guards == [self.master, self.worker], "双机隔离未建立")
-            for ip in self.guards:
-                self.guard(ip, "probe")
-            return {"出口": "本地模式，第 1 阶段前已限制两端公网出口，移除前复测通过"}
-        self.enable_guards()
-        return {"出口": "两端公网 HTTPS 探测被拒绝，保留内网与管理连接"}
-
-    def remove(self):
-        require(checks.preflight(self.a) == self.before, "移除前集群身份变化")
-        output = self.command("remove-worker", [*self.removal, "--expect-node-uid", self.a.expect_node_uid])
-        checks.removed(self.a, self.before[self.master]["uid"])
-        summary = next((s for s in output.splitlines() if s.startswith("已清理 lvscare ")), None)
-        if self.a.archive:
-            require(summary, "未记录 lvscare 日志清理结果")
-        if summary:
-            self.report.data["details"]["Worker 历史日志"] = summary
-        return {"移除后": "仅剩原 Master，Worker 运行时已停止，限时凭据实测可用"}
-
-    def reinstall(self):
-        checks.removed(self.a, self.before[self.master]["uid"])
-        text = self.command("reinstall", self.cli("reinstall", "--expect-cluster-uid",
-                                                   self.a.expect_cluster_uid))
-        self.uid, nodes = c.guard(self.master)
-        ca = digest(Path(c.CA))
-        require(list(nodes) == [self.master] and self.uid != self.a.expect_cluster_uid
-                and ca != self.old_ca and "reset 完成，主机已通过空环境检查" in text,
-                "重装未通过空环境、身份或 CA 轮换核验")
-        return {"新集群 UID": self.uid, "新 CA 文件 SHA256": ca, "空环境检查": "通过",
-                "单节点请求": network_result(text, 6)}
-
-    def add(self):
-        text = self.command("add-worker", self.cli("add-worker", "--ips", self.worker))
-        require("离线镜像已核验，允许 kubelet 启动" in text, "缺少 Worker 镜像放行记录")
-        nodes = checks.rejoined(self.a, self.uid, self.old_key, self.before)
-        return {"新 Master UID": nodes[self.master]["uid"], "新 Worker UID": nodes[self.worker]["uid"],
-                "SSH": "新密钥登录通过，旧授权及临时凭据已回收，其他授权不变",
-                "扩容双向请求": network_result(text, 12),
-                "ctr/crictl 退避次数": text.count("正在写入，等待后重试"),
-                "镜像启动顺序": "校验完成后放行"}
-
-    def verify(self):
-        text = self.command("verify", self.cli("verify", "--smoke", "--k9s-ui"))
-        return network_result(text, 18, ui=True)
-
-    def nfs(self):
-        require(c.guard(self.master)[0] == self.uid, "NFS 验收前集群身份变化")
-        cmd = self.cli("verify")
-        if self.a.nfs_server:
-            text = self.command("nfs", [*cmd, "--nfs-server", self.a.nfs_server,
-                                       "--nfs-share", self.a.nfs_share])
-        else:
-            with tempfile.TemporaryDirectory(prefix="kit-nfs-", dir="/var/tmp") as tmp:
-                script = Path(tmp) / "nfs-fixture.sh"
-                script.write_text(host.resource("nfs-fixture.sh"))
-                text = self.command("nfs", ["bash", script, self.worker,
-                                            self.pkg, *cmd], tmp)
-        require(all(t in text for t in ("NFS CSI writer ", "NFS CSI reader-0 ",
-                                        "NFS CSI 动态供给、重新挂载和回收通过")), "存储读写证据不完整")
-        checks.scope()
-        return {"NFS CSI": "32 MiB RWX，动态供给、Master 写入、Worker 重挂读取、回收通过"}
-
-    def health(self):
-        if self.a.isolate:
-            for ip in self.guards:
-                self.guard(ip, "probe")
-        require(self.files == {str(p.relative_to(self.kit)): digest(p)
-                               for p in self.kit.rglob("*") if p.is_file()}, "运行目录内容变化")
-        result = checks.health(self.master, self.uid)
-        if self.a.archive:
-            name = "kube-sealos-lvscare-" + self.before[self.worker]["name"]
-            pod = c.get("-n", "kube-system", "pod", name)
-            statuses = pod["status"]["containerStatuses"]
-            require(len(statuses) == 1 and statuses[0]["ready"] and statuses[0]["restartCount"] == 0,
-                    "新 Worker 的 lvscare 未就绪或重启计数非零")
-            result["lvscare"] = "Ready，重启计数 0"
-        return result
-
-    def cleanup(self):
-        self.pkg.unlink(missing_ok=True)
-        return {"清理": "临时测试工具已清理"}
-
-    def restore_guards(self):
-        failed = []
-        for ip in reversed(self.guards):
-            try:
-                self.guard(ip, "off")
-            except Exception:
-                failed.append(ip)
-        require(not failed, "临时出口限制未确认撤销 " + ",".join(failed))
-        if self.guards:
-            self.report.data["details"]["出口恢复"] = now() + " 已撤销本轮网络规则及定时器"
-
-    def finish_offline(self):
-        if not self.a.archive or not self.a.isolate:
-            return
-        if self.report.data["stages"].get("health"):
-            for ip in self.guards:
-                self.guard(ip, "probe")
-            self.report.data["details"]["隔离终检"] = now() + " 第 15 阶段后双机仍阻断公网"
-            print(now(), "第 15 阶段后双机公网隔离复测通过", flush=True)
-
-    def run(self):
-        stage = self.report.stage
-        try:
-            try:
-                if self.a.archive and self.a.isolate:
-                    self.start_offline()
-                stage("preflight", self.preflight)
-                stage("hosts", self.hosts)
-                stage("download", self.download)
-                stage("integrity", self.integrity)
-                stage("prepare", self.prepare)
-                stage("plan", self.plan)
-                stage("isolate", self.isolate)
-                stage("remove-worker", self.remove)
-                stage("reinstall", self.reinstall)
-                stage("add-worker", self.add)
-                stage("verify", self.verify)
-                stage("components", lambda: checks.components(self.master, self.worker))
-                stage("nfs", self.nfs)
-                stage("health", self.health)
-            finally:
-                try:
-                    stage("cleanup", self.cleanup)
-                    self.finish_offline()
-                finally:
-                    self.restore_guards()
-        except BaseException as exc:
-            self.report.data["details"]["任务失败"] = str(exc)[:200] if isinstance(exc, RuntimeError) else type(exc).__name__
-            self.report.data["result"] = "FAIL"
-            raise
-        else:
-            self.report.data["result"] = "PASS"
-        finally:
-            self.report.data["details"]["主进程只读 API 重试次数"] = c.API_RETRIES
-            self.report.data["end"] = now()
-            self.report.save()
-            print("验收报告", self.root / "report.md", flush=True)
+STAGES = ["preflight", "hosts", "archive", "integrity", "dependencies", "install", "trust",
+          "plan", "add-worker", "check", "verify", "components", "nfs", "health", "cleanup"]
+OS = ["sh", "-ec", '. /etc/os-release; printf "%s\\n" "$ID" "$VERSION_ID" "$(uname -m)"']
+REMOTE_DIR = r"/var/tmp/sealos-fresh\.[a-zA-Z0-9]{10}"
 
 
 def arguments(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--master-ip", required=True, type=host.ipv4)
-    parser.add_argument("--worker-ip", required=True, type=host.ipv4)
-    parser.add_argument("--expect-cluster-uid", required=True, help="即将销毁的 kube-system UID")
-    parser.add_argument("--expect-node-uid", required=True, help="即将移除的 Worker UID")
-    origin = parser.add_mutually_exclusive_group(required=True)
-    origin.add_argument("--version", help="联网获取指定 GitHub Release，格式 vX.Y.Z")
-    origin.add_argument("--archive", type=Path, help="本地完整离线包，旁边须有同名 .sha256，禁止联网回退")
-    parser.add_argument("--sha256", required=True, help="从可信来源获取的完整包 SHA256")
-    parser.add_argument("--jobs", type=int, default=8)
-    parser.add_argument("--run-dir", type=Path, help="新建的任务目录，默认位于 /opt/sealos-release")
-    parser.add_argument("--isolate", action="store_true", help="限制两端公网出口。本地包覆盖全部 15 阶段，联网包在下载后限制")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--test-nfs", action="store_true", help="启用一次性本机隔离 NFS 服务")
-    mode.add_argument("--nfs-server", type=host.ipv4, help="现有专用测试 NFSv4.1 地址")
-    parser.add_argument("--nfs-share")
-    parser.add_argument("--nfs-deb", type=Path, help="预置的临时 NFS 工具 deb，仅限 --test-nfs")
-    a = parser.parse_args(argv)
-    for uid in (a.expect_cluster_uid, a.expect_node_uid):
-        require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid), "UID 格式错误")
-    require(a.master_ip != a.worker_ip and a.expect_cluster_uid != a.expect_node_uid, "目标不能重复")
-    if a.archive:
-        a.archive = Path(os.path.abspath(a.archive))
-        require(re.fullmatch(r"[A-Za-z0-9._-]+\.tar", a.archive.name), "本地完整包文件名无效")
-        a.version = "local-" + a.sha256[:12]
-    elif not re.fullmatch(r"v\d+\.\d+\.\d+", a.version):
-        raise RuntimeError("版本不合法")
-    require(re.fullmatch("[a-f0-9]{64}", a.sha256)
-            and 1 <= a.jobs <= 64, "版本、SHA256 或并发数不合法")
-    if a.nfs_server:
-        require(not a.nfs_deb and re.fullmatch(r"/[A-Za-z0-9._/-]*", a.nfs_share or "")
-                and ".." not in Path(a.nfs_share).parts, "需要有效的 --nfs-share 共享路径")
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("--master-ip", required=True, type=host.ipv4, help="本机私网地址")
+    p.add_argument("--worker-ip", required=True, type=host.ipv4, help="新 Worker 私网地址")
+    p.add_argument("--bootstrap-key", required=True, type=Path, help="本机 root 私有的 Worker 初始登录密钥绝对路径")
+    p.add_argument("--host-fingerprint", required=True, help="独立核实的 Worker Ed25519 SHA256 指纹")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--archive", type=Path, help="本地完整包，须有同名 .sha256，绝不回退到联网下载")
+    source.add_argument("--version", help="隔离前从 GitHub Release 下载，格式 vX.Y.Z")
+    p.add_argument("--source-on-worker", action="store_true", help="从 Worker 内网传回本地包或在 Worker 联网备料")
+    p.add_argument("--sha256", help="从可信渠道获得的完整包 SHA256")
+    p.add_argument("--jobs", type=int, default=8, help="GitHub 分段下载并发数")
+    p.add_argument("--check-only", action="store_true", help="只预检，不改系统信任、授权或防火墙，不安装")
+    p.add_argument("--isolate", action="store_true", help="正式首装始终隔离公网，无需另加此参数")
+    p.add_argument("--run-dir", type=Path, help="全新任务目录，默认位于 /opt/sealos-release")
+    a = p.parse_args(argv)
+    require(a.master_ip != a.worker_ip, "Master 和 Worker 地址不能相同")
+    require(a.bootstrap_key.is_absolute() and re.fullmatch(r"SHA256:[a-zA-Z0-9/+]{43}", a.host_fingerprint),
+            "需要初始密钥绝对路径及独立核实的 Worker Ed25519 SHA256 指纹")
+    require(1 <= a.jobs <= 64, "下载并发数必须为 1 到 64")
+    if a.archive or a.version is not None:
+        require(re.fullmatch("[0-9a-f]{64}", a.sha256 or ""), "必须提供可信的完整包 SHA256")
+        if a.archive:
+            require(not a.source_on_worker or a.archive.is_absolute(), "Worker 上的归档请使用绝对路径")
+            a.archive = Path(os.path.abspath(a.archive))
+            require(re.fullmatch(r"[A-Za-z0-9._-]+\.tar", a.archive.name), "请指定 .tar 完整包")
+            a.version = "local-" + a.sha256[:12]
+        else:
+            require(re.fullmatch(r"v\d+\.\d+\.\d+", a.version), "无效的 Release 版本")
     else:
-        require(a.nfs_share is None, "--test-nfs 不接受 --nfs-share")
+        require(a.check_only and not (a.source_on_worker or a.sha256), "正式首装须指定 --archive 或 --version 和 --sha256")
+        a.version, a.sha256 = "主机预检", ""
+    a.isolate = not a.check_only
+    if a.run_dir:
+        require(re.fullmatch(r"/[A-Za-z0-9._/-]+", str(a.run_dir)),
+                "任务目录请使用不含空格或特殊字符的绝对路径")
+    a.nfs_deb = a.nfs_server = a.nfs_share = None
     return a
+
+
+class Fresh(rt.Workflow):
+    """No path to remove, reset or reinstall. Use the initial SSH identity until cleanup."""
+
+    def __init__(self, a, report):
+        super().__init__(a, report)
+        self.pin = self.root / "worker.known_hosts"
+        self.stage_dir = None
+        self.downloaded = False
+        self.report.data["mode"] = "fresh-check" if a.check_only else "fresh-install"
+
+    def initial(self, ip, argv):
+        require(ip == self.worker and self.pin.is_file(), "初始 SSH 目标不匹配")
+        cmd = c.ssh(ip, argv)
+        cmd[cmd.index("-i") + 1] = str(self.a.bootstrap_key)
+        cmd[1:1] = ["-F", "/dev/null", "-o", "IdentityAgent=none", "-o", "HostKeyAlgorithms=ssh-ed25519",
+                    "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + str(self.pin)]
+        return cmd
+
+    def guard_ssh(self, ip, cmd, action):
+        return self.initial(ip, cmd)
+
+    def remote(self, *argv, timeout=40):
+        return read(*self.initial(self.worker, argv), stdin=sp.DEVNULL, timeout=timeout)
+
+    def connect(self):
+        require(host.ENTRY and host.ENTRY.is_file(), "请用经过校验的单文件 k8s.py 执行 fresh")
+        self.first = host.fresh_identity(self.master)
+        self.primary = read(*OS)
+        require(self.primary == "ubuntu\n22.04\nx86_64", "首装控制面须为 Ubuntu 22.04 x86_64，请核对角色")
+        require(not c.reset.JOURNAL.exists(), "有未清理的 reset 任务，拒绝首装")
+        scanned = access.verified_host(self.worker, self.a.bootstrap_key, self.a.host_fingerprint)
+        trust = host.KEY.parent / "known_hosts"
+        local = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()
+        require(len(local) >= 2 and local[0] == "ssh-ed25519", "请检查本机 Ed25519 主机公钥")
+        access.already_known(trust, self.master, self.master + " " + " ".join(local[:2]))
+        access.already_known(trust, self.worker, scanned)
+        with self.pin.open("x") as out:
+            print(scanned, file=out)
+        require(self.remote("id", "-u") == "0", "请核对 Worker root 登录权限")
+        self.secondary = self.remote(*OS)
+        require(self.secondary in (self.primary, "rocky\n9.0\nx86_64"),
+                "Worker 需要 Rocky 9.0 或 Ubuntu 22.04 x86_64，请核对系统和离线包")
+        folder = self.remote("mktemp", "-d", "/var/tmp/sealos-fresh.XXXXXXXXXX")
+        require(re.fullmatch(REMOTE_DIR, folder), "Worker 临时目录异常")
+        self.stage_dir = Path(folder)
+        self.entry = self.stage_dir / "k8s.py"
+        # Transfer only this verified entry. No network-facing file server, agent or key forwarding.
+        with host.ENTRY.open("rb") as source:
+            run(*self.initial(self.worker, ["sh", "-ec", 'umask 077; set -C; cat > "$1"', "sh", self.entry]),
+                stdin=source, timeout=40)
+        require(self.remote("sha256sum", self.entry).split()[0] == digest(host.ENTRY), "Worker 入口摘要错误")
+        self.second = self.worker_identity()
+        require(self.first["name"] != self.second["name"] and self.first["machine"] != self.second["machine"],
+                "两机 hostname 或 machine-id 重复，请为克隆主机设置独立身份")
+
+    def worker_identity(self):
+        try:
+            output = read(*self.initial(self.worker, ["python3", "-I", "-B", self.entry, "_join", "fresh-id",
+                                                      self.worker, self.master]),
+                          stdin=sp.DEVNULL, stderr=sp.PIPE, timeout=90)
+            data = json.loads(output)
+        except sp.CalledProcessError as exc:
+            reason = next((line for line in (exc.stderr or "").splitlines()
+                           if line.startswith("新节点操作失败 ") and not host._SENSITIVE.search(line)), "")
+            raise RuntimeError("Worker 空机检查失败。" + (reason[:140] or "请检查 SSH、Python 3.9+ 与系统工具")) from exc
+        except (ValueError, sp.TimeoutExpired) as exc:
+            raise RuntimeError("Worker 身份采集失败，请检查 SSH、Python 版本和登录输出") from exc
+        require(data["ip"] == self.worker and re.fullmatch("[0-9a-f]{32}", data["machine"]),
+                "Worker IP 或 machine-id 无效")
+        return data
+
+    def copy_from_worker(self, src):
+        # Only stream bounded regular files through the pinned, non-interactive connection.
+        sender = """import sys,os,shutil
+from pathlib import Path
+p=Path(sys.argv[1])
+if not p.is_absolute() or p.resolve()!=p or not p.is_file() or not 0<p.stat().st_size<=int(sys.argv[2]):
+    sys.exit('Worker 源文件路径或大小异常')
+with p.open('rb') as f:
+    shutil.copyfileobj(f,sys.stdout.buffer,1024*1024)
+"""
+        for ext, limit in ((".sha256", 1024), ("", 2**31)):
+            target = self.root / (rt.ARCHIVE + ext)
+            cmd = self.initial(self.worker, ["python3", "-I", "-B", "-c", sender, str(src) + ext, limit])
+            with target.open("xb") as out:
+                run(*cmd, stdin=sp.DEVNULL, stdout=out, timeout=1200)
+            if ext:
+                require(target.read_text("ascii").split() == [self.a.sha256, src.name],
+                        "Worker 校验文件与可信摘要不符")
+                target.write_text(f"{self.a.sha256}  {rt.ARCHIVE}\n")
+            else:
+                require(digest(target) == self.a.sha256, "Worker 内网传输归档摘要不符")
+
+    def fetch(self):
+        # The only online operation. Complete it before applying either guard.
+        if self.a.source_on_worker:
+            cmd = ["sh", "-ec", 'cd "$1"; shift; exec "$@"', "sh", self.stage_dir,
+                   "python3", "-I", "-B", "-u", self.entry, "download", "--version", self.a.version,
+                   "--sha256", self.a.sha256, "--jobs", self.a.jobs]
+            self.command("download", self.initial(self.worker, cmd))
+            self.copy_from_worker(self.stage_dir / rt.ARCHIVE)
+            self.report.data["details"]["下载"] = "Worker 从 GitHub Release 下载，私网 SSH 回传并校验"
+        else:
+            self.report.data["details"].update(super().download())
+        self.downloaded = True
+        self.a.archive = self.root / rt.ARCHIVE
+
+    def begin(self):
+        try:
+            self.connect()
+            if self.a.sha256:
+                require(shutil.disk_usage(self.root).free >= 5 * 1024**3, "离线包工作区至少需要 5 GiB 空闲")
+            if self.a.sha256 and not self.a.archive:
+                self.fetch()
+            for ip in (self.master, self.worker):
+                self.guard(ip, "check" if self.a.archive else "check-local")
+            if self.a.isolate:
+                self.enable_guards()
+                self.report.data["details"]["隔离开始"] = rt.now() + " 两端公网出口已阻断，保留内网和管理应答"
+        except (OSError, sp.SubprocessError) as exc:
+            raise RuntimeError("首装准备失败，请核对两机 SSH、初始密钥、系统工具、包来源和 egress.log / download.log") from exc
+
+    def preflight(self):
+        require(host.fresh_identity(self.master) == self.first and self.worker_identity() == self.second,
+                "主机身份或空机状态变化，拒绝继续")
+        return {"空机核验": "两端无集群和运行时，IP、hostname、machine-id 唯一",
+                "系统": profiles.profile(self.primary) + " / " + profiles.profile(self.secondary)}
+
+    def hosts(self):
+        result, errors = {}, []
+        with (self.root / "hosts.log").open("x") as log:
+            for ip, role in ((self.master, "master"), (self.worker, "worker")):
+                try:
+                    result[role + " 部署条件"] = c.check_host(
+                        ip, role, remote_host=ip == self.worker, log=log, transport=self.initial)
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+        require(not errors, "、".join(errors) + "。请按 hosts.log 处理建议修复")
+        require(all(shutil.which(t) for t in ("dpkg-deb", "unshare", "ss", "mountpoint")),
+                "请在控制面补齐 NFS 测试所需的 dpkg-deb、unshare、ss 和 mountpoint")
+        try:
+            run("bash", "-ec", checks.PORT_CHECK)
+            self.remote("bash", "-ec", checks.PORT_CHECK + """
+config=$(/usr/sbin/sshd -T)
+grep -Ex 'gatewayports (no|clientspecified)' <<< "$config"
+grep -Ex 'allowtcpforwarding (yes|all|remote)' <<< "$config"
+grep -Ex 'disableforwarding no' <<< "$config"
+""")
+            run("unshare", "--mount", "--net", "true")
+            run("modprobe", "-n", "nfsd")
+        except (OSError, sp.SubprocessError) as exc:
+            raise RuntimeError("NFS 验收条件不满足，请检查两端 2049 端口、NFS 挂载、Worker SSH 回环反向转发及 Master nfsd 和命名空间") from exc
+        return result
+
+    def archive(self):
+        if not self.downloaded and not self.a.source_on_worker:
+            return super().download()
+        if not self.downloaded:
+            self.copy_from_worker(self.a.archive)
+        path = self.root / rt.ARCHIVE
+        require(Path(str(path) + ".sha256").read_text().split() == [self.a.sha256, rt.ARCHIVE]
+                and digest(path) == self.a.sha256, "完整包 SHA256 不匹配，请更换可信完整包")
+        return {"包来源": "隔离前备料" if self.downloaded else "Worker 本地文件经内网 SSH 回传"}
+
+    def integrity(self):
+        result = super().integrity()
+        require([n for n in self.files if n.endswith(".py")] == ["k8s.py"], "请使用只有 k8s.py 的完整包")
+        require(self.files.get("tools/" + host.NFS_DEB) == host.NFS_SHA, "请重新构建含 NFS 验收工具的完整包")
+        base = self.kit / "sealos-k8s-offline"
+        result["Sealos CLI 目标版本"] = host.sealos_version(base)
+        require(profiles.select(self.kit, self.primary)[0] == self.kit, "请以 Ubuntu 22.04 依赖为基础包")
+        self.worker_root, self.worker_deps = profiles.select(self.kit, self.secondary)
+        return result
+
+    def command(self, name, argv, cwd=None):
+        try:
+            if name not in ("install", "add-worker"):
+                return super().command(name, argv, cwd)
+            # Keep the two mutations independent of the SSH terminal, with no retry or prompt.
+            log = self.root / (name + ".log")
+            log.touch(mode=0o600, exist_ok=False)
+            run("systemd-run", "--wait", "--unit=sealos-" + self.tag + "-" + name,
+                "--property=StandardInput=null", "--property=Restart=no", "--property=UMask=0022",
+                "--property=StandardOutput=append:" + str(log), "--property=StandardError=inherit",
+                "--setenv=DEBIAN_FRONTEND=noninteractive", "--working-directory=" + str(self.kit),
+                *argv, stdin=sp.DEVNULL)
+            return log.read_text(errors="replace")
+        except sp.CalledProcessError as exc:
+            note = {"install": "检查集群与 bootstrap.pending.json，按实际状态使用 resume",
+                    "add-worker": "检查成员及 add.pending.json，按实际状态使用 finish-add",
+                    "worker-dependencies": "检查 RPM 签名、发行版密钥或系统依赖，禁止跳过验签",
+                    "master-check": "核对主机工具、Sealos CLI 和离线系统依赖",
+                    "download": "核对发布版本、网络连接和可信 SHA256"}.get(name, "核对阶段日志后处理")
+            log = self.root / (name + ".log")
+            if name == "worker-dependencies" and log.is_file():
+                detail = log.read_text(errors="replace")
+                if "NOKEY 350d275d" in detail:
+                    note = "缺少 Rocky 9 公钥 NOKEY 350d275d。只预检不会导入，正式 fresh 会先独立验签再修复"
+            error = RuntimeError(f"{name} 退出码 {exc.returncode}，请查看 {name}.log。{note}")
+            error.returncode = exc.returncode
+            raise error from exc
+
+    def dependencies(self):
+        self.command("master-check", self.cli("check"))
+        sources = sorted(n for n in self.files if n.startswith("sealos-k8s-offline/"))
+        size = sum((self.kit / n).stat().st_size for n in sources)
+        size += sum((self.worker_root / n).stat().st_size for n in self.worker_deps)
+        with (self.root / "hosts.log").open("a") as log:
+            c.check_host(self.worker, "worker", remote_host=True, transport=self.initial,
+                         stage_bytes=size + host.ENTRY.stat().st_size, log=log)
+        c.transfer(self.initial, self.worker, self.stage_dir, self.kit, sources,
+                   self.worker_root, self.worker_deps)
+        self.preflight()
+        action = "fresh-check" if self.a.check_only else "fresh-repair"
+        argv = ["python3", "-I", "-B", "-u", self.entry, "_join", action,
+                self.worker, self.master, self.second["machine"]]
+        output = self.command("worker-dependencies", self.initial(self.worker, argv))
+        require("Worker 空机离线依赖检查通过" in output, "Worker 未返回有效的依赖验证结果")
+        if self.secondary.startswith("rocky\n"):
+            require("RPM 签名已核对" in output, "缺少 Rocky 验签记录")
+        result = {"系统依赖": "两端离线依赖模拟通过，Worker 暂存空间充足"}
+        for line in output.splitlines():
+            if line.startswith("Rocky 9 正式公钥 "):
+                self.report.data["details"]["Rocky 公钥"] = line
+            if line.startswith("RPM 签名已核对"):
+                result["Worker RPM"] = line
+        if "Rocky 9 官方公钥已修复" in output:
+            result["自动修复"] = "已导入系统自带的 Rocky 9 正式公钥，并完成系统验签与 DNF 事务预演"
+        return result
+
+    def check_cluster(self, joined):
+        uid, nodes = c.guard(self.master)
+        expected = {self.master: (self.first, "master")}
+        if joined:
+            expected[self.worker] = (self.second, "worker")
+        require(set(nodes) == set(expected) and uid == self.uid, "集群身份或成员发生变化")
+        for ip, (identity, role) in expected.items():
+            n = nodes[ip]
+            require(c.match(identity, n) and n["role"] == role and n["ready"],
+                    f"{ip} 节点身份或角色不符，或尚未就绪")
+        require(nodes[self.master]["uid"] == self.master_uid, "控制面节点 UID 变化")
+        if joined and hasattr(self, "worker_uid"):
+            require(nodes[self.worker]["uid"] == self.worker_uid, "Worker UID 变化")
+        return nodes
+
+    def probe(self):
+        require(self.guards == [self.master, self.worker], "两端公网限制未生效")
+        for ip in self.guards:
+            self.guard(ip, "probe")
+
+    def install(self):
+        self.preflight()
+        self.probe()
+        output = self.command("install", self.cli("install"))
+        self.uid, nodes = c.guard(self.master)
+        self.master_uid = nodes[self.master]["uid"]
+        self.check_cluster(False)
+        return {"新集群 UID": self.uid, "Master UID": self.master_uid,
+                "首装网络请求": rt.network_result(output, 6)}
+
+    def trust(self):
+        self.check_cluster(False)
+        require(self.worker_identity() == self.second, "Worker 身份变化，未追加 SSH 公钥")
+        access.bootstrap(self.master, self.worker, self.a.bootstrap_key, self.a.host_fingerprint,
+                         c.ssh, c.append_line)
+        return {"SSH": "已核实 Worker 指纹，仅授权来自首台 Master 的部署公钥"}
+
+    def plan(self):
+        self.check_cluster(False)
+        self.command("plan", self.cli("add-worker", "--ips", self.worker, "--plan"))
+        return {"加入预演": "通过，已检查 Worker 到新控制面及镜像仓库的连接"}
+
+    def add(self):
+        self.check_cluster(False)
+        require(self.worker_identity() == self.second, "Worker 空机状态或身份变化，已停止加入")
+        self.probe()
+        text = self.command("add-worker", self.cli("add-worker", "--ips", self.worker))
+        require("离线镜像已核验，允许 kubelet 启动" in text, "缺少 Worker 镜像放行记录")
+        self.worker_uid = self.check_cluster(True)[self.worker]["uid"]
+        return {"Worker UID": self.worker_uid, "扩容双向请求": rt.network_result(text, 12),
+                "ctr/crictl 退避次数": text.count("正在写入，等待后重试")}
+
+    def check(self):
+        self.command("check", self.cli("check", "--worker-ip", self.worker))
+        self.before = self.check_cluster(True)
+        return {"部署复核": "集群与双机身份、节点角色、Ready 状态匹配"}
+
+    def components(self):
+        self.check_cluster(True)
+        base = self.kit / "sealos-k8s-offline"
+        result = checks.components(self.master, self.worker, base)
+        expected = host.sealos_binary_sha(base=base)
+        require(digest(Path(shutil.which("sealos"))) == expected, "已安装 Sealos 与离线归档的程序摘要不符")
+        result["Sealos 程序 SHA256"] = expected
+        result.update(checks.runtime_images(self.master, self.worker))
+        return result
+
+    def nfs(self):
+        self.check_cluster(True)
+        result = self.prepare()  # socat and mount.nfs are now installed on both hosts
+        result.update(super().nfs())
+        return result
+
+    def health(self):
+        self.check_cluster(True)
+        result = checks.ingress_readiness()
+        result.update(super().health())
+        return result
+
+    def cleanup(self):
+        try:
+            super().cleanup()
+            if self.report.data["stages"].get("health", {}).get("result") == "PASS":
+                self.check_cluster(True)
+                checks.scope()
+                run("bash", "-ec", checks.PORT_CHECK)
+                checks.remote(self.worker, "bash", "-ec", checks.PORT_CHECK)
+                require(not list(host.STATE.glob("*.pending.json")), "存在未完成的集群操作")
+                require(not checks.remote(self.worker, "find", "/var/tmp", "-maxdepth", "1",
+                                          "-name", "sealos-join.*", "-print"), "Worker 临时扩容目录未清理")
+        finally:
+            if self.stage_dir:
+                require(re.fullmatch(REMOTE_DIR, str(self.stage_dir)), "拒绝删除未知目录")
+                self.remote("python3", "-I", "-B", "-c",
+                            "import shutil,sys; shutil.rmtree(sys.argv[1])", self.stage_dir, timeout=120)
+                self.stage_dir = None
+        return {"清理": "已清理本次 Worker 预检目录和临时验收工具，保留任务目录和日志"}
+
+    def run(self):
+        actions = [self.preflight, self.hosts, self.archive, self.integrity, self.dependencies, self.install,
+                   self.trust, self.plan, self.add, self.check, self.verify, self.components, self.nfs, self.health]
+        self.execute(actions[:len(self.report.order) - 1])
 
 
 def main():
     a = arguments()
-    host.linux()
-    os.environ.update(PYTHONDONTWRITEBYTECODE="1", DEBIAN_FRONTEND="noninteractive")
-    os.umask(0o077)
-    with open(os.devnull, "rb") as null:
-        os.dup2(null.fileno(), 0)
-    with open("/run/sealos-roundtrip.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        path = a.run_dir or Path("/opt/sealos-release") / ("run-" + secrets.token_hex(8))
-        require(path.is_absolute() and path.resolve() == path and not os.path.lexists(path),
-                "任务目录必须是全新的绝对路径，不能包含链接")
-        for parent in path.parents:
-            if parent.exists():
-                require(parent.stat().st_uid == 0 and not parent.stat().st_mode & 0o022,
-                        "请使用仅 root 可写的父目录")
-        for tree in (*c.reset.TREES, host.STATE, host.KEY.parent):
-            require(tree not in path.parents and tree != path and tree not in SCRIPTS.parents,
-                    "任务目录和入口脚本须在集群清理范围外")
-        path.mkdir(mode=0o700, parents=True)
-        print("任务目录", path, flush=True)
-        report = Report(path, a)
-        Workflow(a, report).run()
+    stages = STAGES
+    if a.check_only:
+        stages = STAGES[:5 if a.sha256 else 2] + ["cleanup"]
+    rt.launch(a, Fresh, stages, "双机预检" if a.check_only else "双节点首次离线安装验收")
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print("未通过", str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__,
-              file=sys.stderr)
-        sys.exit(1)
+        sys.exit("未通过 " + (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__))
 ''',
     'nfs-fixture.sh': r'''#!/bin/bash
 # Temporary NFSv4.1 service on loopback only. Run from a private disposable directory.
@@ -4042,16 +4816,27 @@ exit 1
 set -euo pipefail
 action=$1
 tag=$2
-[[ $tag =~ ^kitproof[0-9a-f]{12}$ ]]
+[[ $tag =~ ^kitproof[0-9a-f]{12}$ ]] || exit 2
 case "$action" in
   check|on|check-local|on-local)
     command -v nft >/dev/null
     command -v systemd-run >/dev/null
     ! nft list table inet "$tag" &>/dev/null || exit 18
     # Refuse hosts with multiple uplinks rather than promise isolation.
-    dev=$(ip -4 route show default | awk '{print $5}')
-    [[ $dev =~ ^[a-zA-Z0-9_.-]+$ ]]
-    test -z "$(ip -6 route show default)"
+    routes=$(ip -4 route show default)
+    dev=$(awk '{for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' <<< "$routes")
+    if [[ -z "$routes" && "$action" == *-local ]]; then
+      # Private LAN only. Cover every non-loopback interface even if a route appears later.
+      interfaces='oifname "lo" return'
+    else
+      [[ "$routes" != *$'\n'* && "$dev" != *$'\n'* && $dev =~ ^[a-zA-Z0-9_.-]+$ ]] || {
+        echo '无法确定唯一出口，请检查 ip -4 route show default' >&2
+        exit 1
+      }
+      interfaces="oifname != \"$dev\" return"
+    fi
+    routes6=$(ip -6 route show default)
+    test -z "$routes6" || { echo '检测到 IPv6 默认出口，请检查网络隔离条件' >&2; exit 1; }
     exceptions='ct state established,related return
   tcp sport 22 return
   udp dport { 67, 123, 547 } return'
@@ -4062,7 +4847,7 @@ case "$action" in
     rules=$(cat <<RULES
 table inet $tag {
  chain gate {
-  oifname != "$dev" return
+  $interfaces
   $exceptions
   ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } return
   counter reject
@@ -4088,7 +4873,14 @@ RULES
     # A documentation address makes the test independent of DNS, GitHub and public services.
     packets() { nft list chain inet "$tag" gate | awk '/counter packets .* reject/{print $3}'; }
     before=$(packets)
-    [[ "$before" =~ ^[0-9]+$ ]]
+    [[ "$before" =~ ^[0-9]+$ ]] || exit 1
+    routes=$(ip -4 route show default)
+    routes6=$(ip -6 route show default)
+    if [[ -z "$routes" && -z "$routes6" ]] &&
+       ! ip -4 route get 198.51.100.1 &>/dev/null; then
+      echo "No default or test route on $(hostname), guard installed  packets $before"
+      exit 0
+    fi
     if curl -q --noproxy '*' -sI --connect-timeout 2 --max-time 3 https://198.51.100.1/ -o /dev/null; then exit 1; fi
     after=$(packets)
     [[ "$after" =~ ^[0-9]+$ ]] && (( after > before )) || exit 1
@@ -4106,12 +4898,15 @@ RULES
     if nft list table inet "$tag" &>/dev/null; then nft delete table inet "$tag"; fi
     systemctl stop "$tag.timer" 2>/dev/null || true
     tables=$(nft list tables)
-    [[ "$tables" != *"table inet $tag"* ]]
+    [[ "$tables" != *"table inet $tag"* ]] || exit 1
     if systemctl is-active --quiet "$tag.timer"; then exit 1; fi
     echo "Egress guard removed on $(hostname)"
     ;;
   *) exit 2 ;;
 esac
+''',
+    'base.pins': r'''8aff53f822c3bc35f972849300b99d2b436d4b3f72ee75c60b8c36ac47f04764
+9bab3ceb9b003f184269e1b272557d90eb65f1d482896b6501b3bbcfa48eaf44
 ''',
 }
 
@@ -4125,7 +4920,7 @@ def start():
     entry = Path(__file__).resolve()
     action = sys.argv[1]
     # The two private actions are used only on staged nodes over SSH.
-    dispatch = {"download": "fetch-kit", "roundtrip": "roundtrip",
+    dispatch = {"download": "fetch-kit", "roundtrip": "roundtrip", "fresh": "fresh",
                 "_join": "offline", "_remove": "worker"}
     target = dispatch.get(action, "cluster")
     if action in dispatch:
@@ -4133,12 +4928,14 @@ def start():
         sys.argv[0] = "k8s.py " + action
     sys.dont_write_bytecode = True
     for name in LIBRARIES:
+        if name == "roundtrip" and target != "fresh":
+            break
         module = ModuleType(name)
         module.__file__ = str(entry.parent / "scripts" / (name + ".py"))
         module.__dict__.update(__entry__=entry, __embedded__=FILES)
         sys.modules[name] = module
         exec(compile(FILES[name + ".py"], module.__file__, "exec"), module.__dict__)
-        if name == "offline" and target in ("fetch-kit", "offline"):
+        if name == "rocky" and target in ("fetch-kit", "offline"):
             break
         if name == "reset_network" and target == "worker":
             break

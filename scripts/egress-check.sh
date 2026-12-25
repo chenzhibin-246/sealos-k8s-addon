@@ -3,16 +3,27 @@
 set -euo pipefail
 action=$1
 tag=$2
-[[ $tag =~ ^kitproof[0-9a-f]{12}$ ]]
+[[ $tag =~ ^kitproof[0-9a-f]{12}$ ]] || exit 2
 case "$action" in
   check|on|check-local|on-local)
     command -v nft >/dev/null
     command -v systemd-run >/dev/null
     ! nft list table inet "$tag" &>/dev/null || exit 18
     # Refuse hosts with multiple uplinks rather than promise isolation.
-    dev=$(ip -4 route show default | awk '{print $5}')
-    [[ $dev =~ ^[a-zA-Z0-9_.-]+$ ]]
-    test -z "$(ip -6 route show default)"
+    routes=$(ip -4 route show default)
+    dev=$(awk '{for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' <<< "$routes")
+    if [[ -z "$routes" && "$action" == *-local ]]; then
+      # Private LAN only. Cover every non-loopback interface even if a route appears later.
+      interfaces='oifname "lo" return'
+    else
+      [[ "$routes" != *$'\n'* && "$dev" != *$'\n'* && $dev =~ ^[a-zA-Z0-9_.-]+$ ]] || {
+        echo '无法确定唯一出口，请检查 ip -4 route show default' >&2
+        exit 1
+      }
+      interfaces="oifname != \"$dev\" return"
+    fi
+    routes6=$(ip -6 route show default)
+    test -z "$routes6" || { echo '检测到 IPv6 默认出口，请检查网络隔离条件' >&2; exit 1; }
     exceptions='ct state established,related return
   tcp sport 22 return
   udp dport { 67, 123, 547 } return'
@@ -23,7 +34,7 @@ case "$action" in
     rules=$(cat <<RULES
 table inet $tag {
  chain gate {
-  oifname != "$dev" return
+  $interfaces
   $exceptions
   ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } return
   counter reject
@@ -49,7 +60,14 @@ RULES
     # A documentation address makes the test independent of DNS, GitHub and public services.
     packets() { nft list chain inet "$tag" gate | awk '/counter packets .* reject/{print $3}'; }
     before=$(packets)
-    [[ "$before" =~ ^[0-9]+$ ]]
+    [[ "$before" =~ ^[0-9]+$ ]] || exit 1
+    routes=$(ip -4 route show default)
+    routes6=$(ip -6 route show default)
+    if [[ -z "$routes" && -z "$routes6" ]] &&
+       ! ip -4 route get 198.51.100.1 &>/dev/null; then
+      echo "No default or test route on $(hostname), guard installed  packets $before"
+      exit 0
+    fi
     if curl -q --noproxy '*' -sI --connect-timeout 2 --max-time 3 https://198.51.100.1/ -o /dev/null; then exit 1; fi
     after=$(packets)
     [[ "$after" =~ ^[0-9]+$ ]] && (( after > before )) || exit 1
@@ -67,7 +85,7 @@ RULES
     if nft list table inet "$tag" &>/dev/null; then nft delete table inet "$tag"; fi
     systemctl stop "$tag.timer" 2>/dev/null || true
     tables=$(nft list tables)
-    [[ "$tables" != *"table inet $tag"* ]]
+    [[ "$tables" != *"table inet $tag"* ]] || exit 1
     if systemctl is-active --quiet "$tag.timer"; then exit 1; fi
     echo "Egress guard removed on $(hostname)"
     ;;
