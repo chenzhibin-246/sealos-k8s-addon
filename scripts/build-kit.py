@@ -9,6 +9,7 @@ import tempfile
 import urllib.request
 
 import k9s_tool
+import official
 import profiles
 import singlefile
 from offline import NFS_DEB, NFS_SHA, digest, require, verify_files
@@ -121,8 +122,8 @@ def normalize(info):
 
 
 def build(args):
-    require(not (args.overlay and args.sealos_archive),
-            "更换 Sealos 必须构建完整包，增量包不包含基础 CLI")
+    require(not ((args.overlay or args.addons_from) and args.sealos_archive),
+            "更换 Sealos 必须构建完整包，增量包和组件包不包含基础 CLI")
     profile = singlefile.base_profile(args.sealos_archive, args.sealos_sha256)
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -130,19 +131,22 @@ def build(args):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         kit = Path(tmp) / "sealos-kit"
         kit.mkdir()
-        (kit / "k8s.py").write_bytes(singlefile.render(profile))
-        shutil.copyfile(ROOT / "README.md", kit / "README.md")
-        prepare_k9s(kit / "tools", args.k9s_archive, args.download)
-        prepare_nfs(kit / "tools", args)
-        prepare_packages(kit / "host-packages", args)
-        verify_files(kit / "host-packages", host=True)
-        extra_packages(kit, args)
+        if args.addons_from:
+            official.extract_addons(Path(os.path.abspath(args.addons_from)), kit)
+        else:
+            (kit / "k8s.py").write_bytes(singlefile.render(profile))
+            shutil.copyfile(ROOT / "README.md", kit / "README.md")
+            prepare_k9s(kit / "tools", args.k9s_archive, args.download)
+            prepare_nfs(kit / "tools", args)
+            prepare_packages(kit / "host-packages", args)
+            verify_files(kit / "host-packages", host=True)
+            extra_packages(kit, args)
         base = kit / "sealos-k8s-offline"
         if args.base_dir:
             for name in verify_files(args.base_dir) + ["SHA256SUMS"]:
                 (base / name).parent.mkdir(exist_ok=True, parents=True)
                 shutil.copyfile(args.base_dir / name, base / name)
-        elif not args.overlay:
+        elif not (args.overlay or args.addons_from):
             release = args.release or Path(RELEASE)
             require(release.is_file() and digest(release) == RELEASE_SHA,
                     "需要已核验的 v1.0.0 tar.gz，或通过 --base-dir 指定解包目录")
@@ -156,7 +160,7 @@ def build(args):
                         (kit / p).parent.mkdir(exist_ok=True, parents=True)
                         with archive.extractfile(item) as src, (kit / p).open("xb") as dst:
                             shutil.copyfileobj(src, dst)
-        if not args.overlay:
+        if not (args.overlay or args.addons_from):
             singlefile.stage_base(base, profile, args.sealos_archive)
         # The images are already compressed. Store once without recompression.
         with tarfile.open(Path(tmp) / "kit.tar", "w") as out:
@@ -175,6 +179,7 @@ if __name__ == "__main__":
     source.add_argument("--release", type=Path, help="本地 v1.0.0 tar.gz")
     source.add_argument("--base-dir", type=Path, help="已解包的 v1.0.0 根目录")
     source.add_argument("--overlay", action="store_true", help="打包脚本、文档、K9s 和系统依赖，集群扩容需配合原包")
+    source.add_argument("--addons-from", type=Path, help="从已发布完整包提取受信组件，供 fresh --offline-dir 复用")
     parser.add_argument("--k9s-archive", type=Path, help="本地 K9s Linux amd64 官方 tar.gz")
     parser.add_argument("--nfs-deb", type=Path, help="固定版本的 Jammy amd64 NFS 验收工具")
     parser.add_argument("--debs", type=Path, default=Path("debs"), help="六个 Jammy 包的缓存目录")
@@ -187,6 +192,8 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", type=Path)
     try:
         args = parser.parse_args()
+        if args.output is None and args.addons_from:
+            args.output = Path(official.ADDONS)
         if args.output is None:
             args.output = Path("sealos-overlay-amd64.tar" if args.overlay else "sealos-kit-amd64.tar")
         build(args)

@@ -58,7 +58,7 @@ class Report:
         lines = [f"# {d['version']} {self.title}", "",
                  f"**{d['result']}**　{d['start']} 至 {d.get('end', '执行中')}", "",
                  f"Master {d['master']}　Worker {d['worker']}", "",
-                 f"预期 SHA256　`{d['sha256']}`", "",
+                 (f"预期 SHA256　`{d['sha256']}`" if d["sha256"] else "各文件摘要见验收记录"), "",
                  "| 阶段 | 结果 | 退出码 | 耗时（秒） | 开始时间 |",
                  "| --- | --- | ---: | ---: | --- |"]
         for name in self.order:
@@ -142,6 +142,7 @@ def unpack(folder, sha):
     legacy = {"scripts/cluster.py", "scripts/rejoin.py", "scripts/storage_check.py",
               "scripts/offline.py", "scripts/k9s_tool.py"}
     require("k8s.py" in files or legacy <= files.keys(), "需要单文件版或兼容完整包")
+    require("official.lock" not in files, "完整包禁止覆盖官方包选择，请使用原始完整包")
     host.verify_files(kit / "sealos-k8s-offline")
     host.verify_files(kit / "host-packages", host=True)
     for profile in (kit / "host-profiles").glob("*/host-packages"):
@@ -254,9 +255,13 @@ class Workflow:
             result[result.index("-i") + 1] = str(rejoin.location(ip) / "identity")
         return result
 
+    @property
+    def local_media(self):
+        return self.a.archive or getattr(self.a, "offline_dir", None)
+
     def guard(self, ip, action):
         script = host.resource("egress-check.sh")
-        if self.a.archive and action != "off":
+        if self.local_media and action != "off":
             action += "-local"
         cmd = ["bash", "-s", "--", action, self.tag]
         if ip != self.master:
@@ -272,7 +277,7 @@ class Workflow:
                        text=True, stdout=out, stderr=sp.STDOUT, timeout=35, check=True)
 
     def fetch_fixture(self):
-        require(not self.a.archive, "本地模式禁止联网获取工具")
+        require(not self.local_media, "本地模式禁止联网获取工具")
         # Keep the run directory private. Drop privileges before invoking APT.
         apt = pwd.getpwnam("_apt")
         with tempfile.TemporaryDirectory(prefix="sealos-nfs-deb-", dir="/var/tmp") as tmp:
@@ -293,7 +298,7 @@ class Workflow:
 
     def stage_fixture(self):
         source = self.a.nfs_deb or self.kit / "tools" / NFS_DEB
-        if not self.a.archive and not self.a.nfs_deb and not (self.kit / "k8s.py").exists() and not source.exists():
+        if not self.local_media and not self.a.nfs_deb and not (self.kit / "k8s.py").exists() and not source.exists():
             # Only the legacy, online Release workflow may fetch a missing v1.4.0 fixture.
             self.fetch_fixture()
             origin = "旧版联网备料"
@@ -398,7 +403,7 @@ class Workflow:
         return network_result(text, 18, ui=True)
 
     def nfs(self):
-        require(c.guard(self.master)[0] == self.uid, "NFS 验收前集群身份变化")
+        require(c.guard(self.master, self.kit / "sealos-k8s-offline")[0] == self.uid, "NFS 验收前集群身份变化")
         cmd = self.cli("verify")
         if self.a.nfs_server:
             text = self.command("nfs", [*cmd, "--nfs-server", self.a.nfs_server,
@@ -420,8 +425,8 @@ class Workflow:
                 self.guard(ip, "probe")
         require(self.files == {str(p.relative_to(self.kit)): digest(p)
                                for p in self.kit.rglob("*") if p.is_file()}, "运行目录内容变化")
-        result = checks.health(self.master, self.uid)
-        if self.a.archive:
+        result = checks.health(self.master, self.uid, self.kit / "sealos-k8s-offline")
+        if self.local_media:
             name = "kube-sealos-lvscare-" + self.before[self.worker]["name"]
             pod = c.get("-n", "kube-system", "pod", name)
             statuses = pod["status"]["containerStatuses"]
@@ -446,7 +451,7 @@ class Workflow:
             self.report.data["details"]["出口恢复"] = now() + " 已撤销本轮网络规则及定时器"
 
     def finish_offline(self):
-        if not self.a.archive or not self.a.isolate:
+        if not self.local_media or not self.a.isolate:
             return
         if self.report.data["stages"].get("health"):
             for ip in self.guards:

@@ -68,7 +68,7 @@ class Fresh(unittest.TestCase):
             call(W, "off"), call(M, "off")])
 
     def test_check_only_never_installs_or_activates_firewall(self):
-        for media, count in (([], 2), (MEDIA, 5)):
+        for media, count in (([], 2), (MEDIA, 5), (["--offline-dir", "/opt/media"], 5)):
             order = fresh.STAGES[:count] + ["cleanup"]
             with patch.object(rt, "launch") as launch, patch.object(sys, "argv",
                     ["k8s.py"] + COMMON + media + ["--check-only"]):
@@ -81,6 +81,16 @@ class Fresh(unittest.TestCase):
             self.assertTrue(all(c.args[1].startswith("check") for c in job.guard.call_args_list))
             job.install.assert_not_called()
             job.trust.assert_not_called()
+
+    def test_directory_mode_uses_same_15_stages_without_download(self):
+        job = self.make_job(["--offline-dir", "/opt/media"])
+        calls = self.simulate(job)
+        job.run()
+        self.assertEqual(list(self.state()["stages"]), fresh.STAGES)
+        self.assertEqual(calls, ["connect"] + ["add" if s == "add-worker" else s for s in fresh.STAGES])
+        job.fetch.assert_not_called()
+        self.assertEqual(self.state()["result"], "PASS")
+        self.assertTrue(job.a.isolate)
 
     def test_guard_on_disconnected_lan_uses_no_public_endpoint(self):
         script = offline.resource("egress-check.sh")

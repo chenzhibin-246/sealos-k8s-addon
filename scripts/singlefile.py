@@ -10,10 +10,11 @@ import offline as host
 SOURCE = Path(__file__).resolve().parent
 # Standard-library-only modules in dependency order. No sources read from the
 # customer's working directory, no zip extraction and no generated .py files.
-LIBS = ("offline", "rocky", "host_probe", "k9s_tool", "profiles", "access", "rejoin",
+LIBS = ("offline", "official", "rocky", "host_probe", "k9s_tool", "profiles", "access", "rejoin",
         "reset_network", "reset", "storage_check", "cluster", "acceptance", "removal", "roundtrip")
 BUNDLED = tuple(name + ".py" for name in LIBS) + (
-    "worker.py", "fetch-kit.py", "fresh.py", "nfs-fixture.sh", "egress-check.sh")
+    "worker.py", "fetch-kit.py", "fresh.py", "nfs-fixture.sh", "egress-check.sh",
+    "addons.lock", "check-single-node-host.sh")
 
 TEMPLATE = '''#!/usr/bin/env python3
 """Kubernetes 离线部署。直接执行 python3 k8s.py 查看中文使用说明。"""
@@ -28,6 +29,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
   新机双节点首装    fresh          python3 k8s.py fresh --help  （加 --check-only 仅预检）
+  官方包离线首装    fresh          同一命令改用 --offline-dir /opt/offline，自动核对 CLI、集群镜像和配套组件
   空白主机首次安装  install        python3 k8s.py install --master-ip 192.168.7.10
   查看集群与 K9s    verify         python3 k8s.py verify --master-ip 192.168.7.10 --k9s-ui
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20

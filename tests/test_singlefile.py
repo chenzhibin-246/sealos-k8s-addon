@@ -30,6 +30,12 @@ def healthy():
 
 
 class Hosts(unittest.TestCase):
+    def test_directory_install_requires_free_space_and_loadable_modules(self):
+        for change in ({"disk": 9 * probe.GIB}, {"modules": ["overlay"]}):
+            facts = dict(healthy(), **change)
+            self.assertIn("FAIL", [r[0] for r in probe.evaluate(facts, "worker", False, strict=True)])
+            self.assertNotIn("FAIL", [r[0] for r in probe.evaluate(facts, "worker", False)])
+
     def test_minimums_and_existing_cluster(self):
         for os_name, ver in (("ubuntu", "22.04"), ("rocky", "9.0")):
             f = dict(healthy(), os=os_name, version=ver, ports=[6443, 80, 443])

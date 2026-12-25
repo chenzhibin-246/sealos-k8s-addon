@@ -7,11 +7,13 @@ import re
 import shutil
 import subprocess as sp
 import sys
+import tarfile
 
 import acceptance as checks
 import access
 import cluster as c
 import offline as host
+import official
 import profiles
 import roundtrip as rt
 from offline import digest, read, require, run
@@ -30,6 +32,9 @@ def arguments(argv=None):
     p.add_argument("--host-fingerprint", required=True, help="独立核实的 Worker Ed25519 SHA256 指纹")
     source = p.add_mutually_exclusive_group()
     source.add_argument("--archive", type=Path, help="本地完整包，须有同名 .sha256，绝不回退到联网下载")
+    source.add_argument("--offline-dir", type=Path, help="扫描本地官方 Sealos 包、Kubernetes OCI tar 和配套组件包或完整包")
+    p.add_argument("--sealos-sha256", help="官方 CLI 压缩包的可信 SHA256，可用同名 .sha256 代替")
+    p.add_argument("--k8s-sha256", help="Kubernetes 镜像 tar 的可信 SHA256，可用同名 .sha256 代替")
     source.add_argument("--version", help="隔离前从 GitHub Release 下载，格式 vX.Y.Z")
     p.add_argument("--source-on-worker", action="store_true", help="从 Worker 内网传回本地包或在 Worker 联网备料")
     p.add_argument("--sha256", help="从可信渠道获得的完整包 SHA256")
@@ -42,7 +47,15 @@ def arguments(argv=None):
     require(a.bootstrap_key.is_absolute() and re.fullmatch(r"SHA256:[a-zA-Z0-9/+]{43}", a.host_fingerprint),
             "需要初始密钥绝对路径及独立核实的 Worker Ed25519 SHA256 指纹")
     require(1 <= a.jobs <= 64, "下载并发数必须为 1 到 64")
-    if a.archive or a.version is not None:
+    for sha in (a.sealos_sha256, a.k8s_sha256):
+        require(sha is None or (a.offline_dir and re.fullmatch(official.HEX, sha)),
+                "官方包摘要须为 64 位小写 SHA256 且仅与 --offline-dir 配合")
+    if a.offline_dir:
+        require(a.sha256 is None and not a.source_on_worker,
+                "--offline-dir 只读取 Master 本地文件，请移除 --sha256 和 --source-on-worker")
+        a.offline_dir = Path(os.path.abspath(a.offline_dir))
+        a.version, a.sha256 = "官方离线目录", ""
+    elif a.archive or a.version is not None:
         require(re.fullmatch("[0-9a-f]{64}", a.sha256 or ""), "必须提供可信的完整包 SHA256")
         if a.archive:
             require(not a.source_on_worker or a.archive.is_absolute(), "Worker 上的归档请使用绝对路径")
@@ -52,7 +65,8 @@ def arguments(argv=None):
         else:
             require(re.fullmatch(r"v\d+\.\d+\.\d+", a.version), "无效的 Release 版本")
     else:
-        require(a.check_only and not (a.source_on_worker or a.sha256), "正式首装须指定 --archive 或 --version 和 --sha256")
+        require(a.check_only and not (a.source_on_worker or a.sha256),
+                "正式首装须指定 --offline-dir，或使用 --archive / --version 和 --sha256")
         a.version, a.sha256 = "主机预检", ""
     a.isolate = not a.check_only
     if a.run_dir:
@@ -172,12 +186,12 @@ with p.open('rb') as f:
     def begin(self):
         try:
             self.connect()
-            if self.a.sha256:
+            if self.a.sha256 or self.a.offline_dir:
                 require(shutil.disk_usage(self.root).free >= 5 * 1024**3, "离线包工作区至少需要 5 GiB 空闲")
             if self.a.sha256 and not self.a.archive:
                 self.fetch()
             for ip in (self.master, self.worker):
-                self.guard(ip, "check" if self.a.archive else "check-local")
+                self.guard(ip, "check" if self.local_media else "check-local")
             if self.a.isolate:
                 self.enable_guards()
                 self.report.data["details"]["隔离开始"] = rt.now() + " 两端公网出口已阻断，保留内网和管理应答"
@@ -196,7 +210,8 @@ with p.open('rb') as f:
             for ip, role in ((self.master, "master"), (self.worker, "worker")):
                 try:
                     result[role + " 部署条件"] = c.check_host(
-                        ip, role, remote_host=ip == self.worker, log=log, transport=self.initial)
+                        ip, role, remote_host=ip == self.worker, log=log, transport=self.initial,
+                        strict=bool(self.a.offline_dir))
                 except RuntimeError as exc:
                     errors.append(str(exc))
         require(not errors, "、".join(errors) + "。请按 hosts.log 处理建议修复")
@@ -217,6 +232,16 @@ grep -Ex 'disableforwarding no' <<< "$config"
         return result
 
     def archive(self):
+        if self.a.offline_dir:
+            try:
+                self.selection, self.companion = official.stage_inputs(self.a, self.kit)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError) as exc:
+                raise RuntimeError("官方包或校验文件无法解析，请检查 Sealos tar.gz 和 .sha256。" + official.OCI_HELP) from exc
+            target = self.selection
+            print("Sealos", target["cli"], "Kubernetes", target["ref"], flush=True)
+            return {"包来源": "本地官方包和 " + self.companion.name, "Sealos 归档 SHA256": target["cli_sha"],
+                    "Kubernetes 归档 SHA256": target["image_sha"], "集群镜像": target["ref"],
+                    "兼容性": "linux/amd64，Sealos 与 Kubernetes 版本、rootfs、containerd、OCI 摘要通过"}
         if not self.downloaded and not self.a.source_on_worker:
             return super().download()
         if not self.downloaded:
@@ -227,7 +252,17 @@ grep -Ex 'disableforwarding no' <<< "$config"
         return {"包来源": "隔离前备料" if self.downloaded else "Worker 本地文件经内网 SSH 回传"}
 
     def integrity(self):
-        result = super().integrity()
+        if self.a.offline_dir:
+            try:
+                self.files = official.stage_kit(self.kit, self.selection, self.companion)
+            except (OSError, ValueError, EOFError, tarfile.TarError) as exc:
+                raise RuntimeError("配套组件读取失败，请检查磁盘及组件来源。" + official.MEDIA_HELP) from exc
+            require(self.files["k8s.py"] == digest(host.ENTRY), "入口变化，请核对 k8s.py 校验文件")
+            rt.atomic(self.root / "manifest.json", json.dumps(self.files, indent=2))
+            result = {"单文件 SHA256": self.files["k8s.py"],
+                      "配套组件": f"内置清单 {len(official.addons())} 个文件 SHA256 均通过"}
+        else:
+            result = super().integrity()
         require([n for n in self.files if n.endswith(".py")] == ["k8s.py"], "请使用只有 k8s.py 的完整包")
         require(self.files.get("tools/" + host.NFS_DEB) == host.NFS_SHA, "请重新构建含 NFS 验收工具的完整包")
         base = self.kit / "sealos-k8s-offline"
@@ -256,6 +291,11 @@ grep -Ex 'disableforwarding no' <<< "$config"
                     "master-check": "核对主机工具、Sealos CLI 和离线系统依赖",
                     "download": "核对发布版本、网络连接和可信 SHA256"}.get(name, "核对阶段日志后处理")
             log = self.root / (name + ".log")
+            if name == "master-check" and log.is_file():
+                detail = next((s for s in log.read_text(errors="replace").splitlines()
+                               if s.startswith("操作失败 ") and not host._SENSITIVE.search(s)), "")
+                if detail:
+                    note = detail[:120] + "。请更换不匹配的文件或修复主机依赖后重试"
             if name == "worker-dependencies" and log.is_file():
                 detail = log.read_text(errors="replace")
                 if "NOKEY 350d275d" in detail:
@@ -264,9 +304,27 @@ grep -Ex 'disableforwarding no' <<< "$config"
             error.returncode = exc.returncode
             raise error from exc
 
+    def target_hosts(self, version):
+        if version.startswith("v1.35."):
+            cmd = ("stat", "-fc", "%T", "/sys/fs/cgroup")
+            try:
+                for role, kind in (("Master", read(*cmd)), ("Worker", self.remote(*cmd))):
+                    require(kind == "cgroup2fs",
+                            f"{role} 不支持 {version}，请启用统一 cgroup v2，重启后用 stat -fc %T /sys/fs/cgroup 核对")
+            except (OSError, sp.SubprocessError) as exc:
+                raise RuntimeError("无法检查 cgroup v2，请核对 SSH 及两机 stat -fc %T /sys/fs/cgroup 的输出") from exc
+            self.report.data["details"]["cgroup"] = "两机均已启用 cgroup v2"
+
     def dependencies(self):
         self.command("master-check", self.cli("check"))
         sources = sorted(n for n in self.files if n.startswith("sealos-k8s-offline/"))
+        if self.a.offline_dir:
+            base = self.kit / official.BASE
+            version = official.selected(base)["ref"].rsplit(":", 1)[1]
+            self.target_hosts(version)
+            official.check_charts(base, version)
+            self.report.data["details"]["Chart 兼容性"] = f"按 Kubernetes {version} 离线渲染 4 个 Chart 通过"
+            sources.append(official.LOCK)
         size = sum((self.kit / n).stat().st_size for n in sources)
         size += sum((self.worker_root / n).stat().st_size for n in self.worker_deps)
         with (self.root / "hosts.log").open("a") as log:
@@ -293,7 +351,7 @@ grep -Ex 'disableforwarding no' <<< "$config"
         return result
 
     def check_cluster(self, joined):
-        uid, nodes = c.guard(self.master)
+        uid, nodes = c.guard(self.master, self.kit / official.BASE)
         expected = {self.master: (self.first, "master")}
         if joined:
             expected[self.worker] = (self.second, "worker")
@@ -316,7 +374,7 @@ grep -Ex 'disableforwarding no' <<< "$config"
         self.preflight()
         self.probe()
         output = self.command("install", self.cli("install"))
-        self.uid, nodes = c.guard(self.master)
+        self.uid, nodes = c.guard(self.master, self.kit / official.BASE)
         self.master_uid = nodes[self.master]["uid"]
         self.check_cluster(False)
         return {"新集群 UID": self.uid, "Master UID": self.master_uid,
@@ -356,7 +414,7 @@ grep -Ex 'disableforwarding no' <<< "$config"
         expected = host.sealos_binary_sha(base=base)
         require(digest(Path(shutil.which("sealos"))) == expected, "已安装 Sealos 与离线归档的程序摘要不符")
         result["Sealos 程序 SHA256"] = expected
-        result.update(checks.runtime_images(self.master, self.worker))
+        result.update(checks.runtime_images(self.master, self.worker, base))
         return result
 
     def nfs(self):
@@ -400,7 +458,7 @@ def main():
     a = arguments()
     stages = STAGES
     if a.check_only:
-        stages = STAGES[:5 if a.sha256 else 2] + ["cleanup"]
+        stages = STAGES[:5 if a.sha256 or a.offline_dir else 2] + ["cleanup"]
     rt.launch(a, Fresh, stages, "双机预检" if a.check_only else "双节点首次离线安装验收")
 
 

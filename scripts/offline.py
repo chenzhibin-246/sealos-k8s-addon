@@ -150,7 +150,11 @@ def trusted_manifest(manifest):
     pins = EMBEDDED["base.pins"].splitlines() if EMBEDDED is not None else [MANIFEST]
     require(not manifest.is_symlink() and manifest.is_file(), "缺少常规文件 SHA256SUMS")
     text = manifest.read_bytes()
-    require(hashlib.sha256(text).hexdigest() in pins, "离线包清单不匹配，请使用同一构建的完整包和入口")
+    if hashlib.sha256(text).hexdigest() not in pins:
+        import official
+        selection = official.selected(manifest.parent)
+        require(selection and text == official.manifest(selection).encode("ascii"),
+                "离线包清单不匹配，请使用同一构建的完整包和入口")
     return text.decode("ascii")
 
 
@@ -174,6 +178,8 @@ def sealos_binary_sha(check_version=False, base=None):
                 check_sealos_cli(read(cli, "version", timeout=30), base)
                 if shutil.which("sealos"):
                     check_sealos_cli(read("sealos", "version", timeout=30), base)
+                    require(digest(Path(shutil.which("sealos"))) == digest(cli),
+                            "现有 Sealos 与选定程序摘要不符，请先核实并移走冲突的 CLI")
                 print("已核对 Sealos CLI", version, "与离线清单一致", flush=True)
             return digest(cli)
 
@@ -213,6 +219,10 @@ def files_to_send():
     require((BASE / "SHA256SUMS").is_file() and (DEPS / "SHA256SUMS").is_file(),
             "缺少离线制品，请将完整包校验并解压后，在包内运行 k8s.py")
     names = [ENTRY.name if ENTRY else "scripts/offline.py"]
+    if (KIT / "official.lock").exists():
+        import official
+        official.selected(BASE)
+        names.append(official.LOCK)
     for folder in (BASE, DEPS):
         for name in verify_files(folder, host=folder == DEPS) + ["SHA256SUMS"]:
             names.append(str((folder / name).relative_to(KIT)))
