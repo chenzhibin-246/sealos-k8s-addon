@@ -27,6 +27,7 @@ import profiles
 import k9s_tool
 import reset
 import offline as host
+import official
 from offline import (KIT, BASE, BUNDLE, CHECK, KEY, STATE, identity, ipv4,
                      read, require, run, wait_for)
 
@@ -159,10 +160,16 @@ def match(who, node):
     return node and all(who[k] == node[k] for k in ("ip", "name", "machine"))
 
 
-def cluster_hosts(text):
+def kubernetes_image(base=None):
+    target = official.selected(base or BASE)
+    return target["ref"] if target else K8S_IMAGE
+
+
+def cluster_hosts(text, base=None):
     # The supported Clusterfile format stores a sequence of IPs and roles.
     require("\n  phase: ClusterSuccess" in text and "\n  hosts:\n" in text
-            and K8S_IMAGE in text, "Clusterfile 状态或集群镜像不匹配")
+            and re.search(r"(?m)^[ \t]*- [\"']?" + re.escape(kubernetes_image(base)) + r"[\"']?[ \t]*$", text),
+            "Clusterfile 状态或集群镜像不匹配")
     hosts = {}
     for block in text.split("\n  hosts:\n", 1)[1].split("  - ips:\n")[1:]:
         group = re.match(r"((?:    - [0-9.]+:22\n)+)    roles:\n((?:    - [\w-]+\n)+)", block)
@@ -176,12 +183,12 @@ def cluster_hosts(text):
     return hosts
 
 
-def guard(ip):
+def guard(ip, base=None):
     uid = (STATE / "cluster.uid").read_text().strip()
     require(uid and uid == get("namespace", "kube-system")["metadata"]["uid"],
             "kube-system UID 与安装记录不匹配")
     wait_for("API /readyz", lambda: kube("get", "--raw=/readyz") == "ok", 45)
-    declared = cluster_hosts(CLUSTER.read_text())
+    declared = cluster_hosts(CLUSTER.read_text(), base)
     nodes = inventory()
     require(next(iter(declared)) == ip and match(identity(ip), nodes.get(ip)),
             "请在原始控制面使用其本机私网地址执行")
@@ -424,7 +431,7 @@ def verify(ip, tests=()):
     print("验收通过", len(nodes), "个节点", flush=True)
 
 
-def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=None, transport=None):
+def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=None, transport=None, strict=False):
     """Probe deployment prerequisites without requiring a running node to be empty."""
     label = ("Worker" if role == "worker" else "Master") + " " + ipv4(ip)
 
@@ -440,7 +447,7 @@ def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=No
             facts = json.loads(read(*cmd, input=host.resource("host_probe.py"), timeout=60))
         else:
             facts = host_probe.collect(ip)
-        rows = host_probe.evaluate(facts, role, live, stage_bytes)
+        rows = host_probe.evaluate(facts, role, live, stage_bytes, strict)
     except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError) as exc:
         emit(f"[FAIL] {label} 采集失败 {type(exc).__name__}")
         raise RuntimeError(f"{label} 无法完整检查，请核对 SSH、Python 和系统工具") from exc
@@ -508,8 +515,10 @@ def install(ip, resume=False, check=False):
     if not (STATE / "cluster.uid").exists():
         try:
             with host.reserve_bootstrap_ports():
+                selected = official.selected(BASE)
                 run("bash", CHECK, "install-k8s", "--bundle-dir", BUNDLE, "--master-ip", ip,
                     "--ssh-key", KEY, "--ssh-user", "root", "--ssh-port", "22", "--ssh-auth", "key",
+                    *(["--kubernetes-image", selected["ref"]] if selected else []),
                     sealos_log=True)
         finally:
             if CLUSTER.is_file() and not CLUSTER.is_symlink():
@@ -667,7 +676,7 @@ def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
     require(KEY.is_file() and not KEY.is_symlink() and KEY.stat().st_mode & 0o077 == 0,
             "首个控制面的专用 SSH 密钥缺失或权限错误")
     host.check_sealos_cli(read("sealos", "version"))
-    run("sealos", "inspect", K8S_IMAGE, stdout=sp.DEVNULL)
+    run("sealos", "inspect", kubernetes_image(), stdout=sp.DEVNULL)
     require("serverTLSBootstrap: true" in
             get("-n", "kube-system", "cm", "kubelet-config")["data"]["kubelet"].splitlines(),
             "请先启用集群 kubelet serving TLS bootstrap")
@@ -783,6 +792,9 @@ def cli():
             sub.add_argument("--smoke", action="store_true", help="创建临时资源逐节点验证数据路径")
     args = parser.parse_args()
     host.linux()
+    if args.action in ("reset", "reinstall", "remove-worker") and official.selected(BASE):
+        require(kubernetes_image() == K8S_IMAGE,
+                "当前清理工具只校验过原始集群镜像，请使用匹配目标版本且已验签的清理工具，未执行删除")
     ip = args.master_ip
     if args.action == "verify":
         require(bool(args.nfs_share) == bool(args.nfs_server), "请同时指定 --nfs-server 和 --nfs-share")

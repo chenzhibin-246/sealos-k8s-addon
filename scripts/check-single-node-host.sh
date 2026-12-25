@@ -518,9 +518,9 @@ parse_install_args() {
   shift
   while (($#)); do
     case "$1" in
-      --bundle-dir|--master-ip|--ssh-key|--ssh-user|--ssh-port|--ssh-auth|--kubeconfig|--context|--expect-cluster-uid)
+      --bundle-dir|--master-ip|--ssh-key|--ssh-user|--ssh-port|--ssh-auth|--kubeconfig|--context|--expect-cluster-uid|--kubernetes-image)
         case "$mode:$1" in
-          install-k8s:--bundle-dir|install-k8s:--master-ip|\
+          install-k8s:--bundle-dir|install-k8s:--master-ip|install-k8s:--kubernetes-image|\
           install-k8s:--ssh-key|install-k8s:--ssh-user|install-k8s:--ssh-auth|\
           install-k8s:--ssh-port|install-addons:--bundle-dir|\
           install-addons:--kubeconfig|install-addons:--context|\
@@ -535,6 +535,10 @@ parse_install_args() {
         fi
         case "$1" in
           --bundle-dir) BUNDLE_DIR="$2" ;;
+          --kubernetes-image)
+            [[ "$2" =~ ^([a-z0-9][a-z0-9.-]*(:[0-9]+)?/)*labring/kubernetes:v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+              op_fail '集群镜像引用不合法。' '使用 fresh --offline-dir 校验并选择集群镜像。'
+            K8S_IMAGE_REF="$2" ;;
           --master-ip) MASTER_IP="$2" ;;
           --ssh-key) SSH_KEY="$2"; SSH_KEY_EXPLICIT=1 ;;
           --ssh-user) SSH_USER="$2" ;;
@@ -905,7 +909,7 @@ install_k8s_main() {
   require_bundle
   resolve_sealos_archive
   sealos_archive="$BUNDLE_DIR/bin/sealos_${SEALOS_VERSION}_linux_amd64.tar.gz"
-  image_tar="$(bundle_image_file kubernetes-v1.33.6.tar sealos-images/kubernetes-v1.33.6.tar)"
+  image_tar="$(bundle_image_file "kubernetes-${K8S_IMAGE_REF##*:}.tar" "sealos-images/kubernetes-${K8S_IMAGE_REF##*:}.tar")"
   require_file "$sealos_archive"
   tar -tzf "$sealos_archive" 2>/dev/null | grep -Fx sealos >/dev/null ||
     op_fail "Sealos 压缩包损坏：$sealos_archive" '重新准备清单指定的 linux/amd64 压缩包。'
@@ -1284,7 +1288,7 @@ reset_k8s_main() {
   [[ -r "$bundle_root/SHA256SUMS" ]] ||
     op_fail '完整离线包缺少 SHA256SUMS。' \
       '先解压 sealos-k8s-offline-amd64.tar，再传输完整目录。'
-  cluster_image_tar="$(bundle_image_file kubernetes-v1.33.6.tar sealos-images/kubernetes-v1.33.6.tar)"
+  cluster_image_tar="$(bundle_image_file "kubernetes-${K8S_IMAGE_REF##*:}.tar" "sealos-images/kubernetes-${K8S_IMAGE_REF##*:}.tar")"
   image_manifest="$(bundle_image_file k8s-addon-images-amd64.json k8s-addon-images-amd64.json)"
   for required_file in "$cluster_image_tar" "$image_manifest"; do
     require_file "$required_file"

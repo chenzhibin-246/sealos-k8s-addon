@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | 先判断一台新主机能否安装 | `check` | 单文件即可。放在完整包中还能检查制品和模拟安装系统依赖 |
 | 只检查两台新机 | `fresh --check-only` | 入口和 Worker 登录信息。带上完整包可检查制品和系统依赖 |
-| 两台新机一次装完并验收 | [`fresh`](#双节点新机一键离线首装) | 同一次构建的入口、完整包、校验文件及可信 SHA256。自动预检、创建集群、加入 Worker、生成报告 |
+| 两台新机用完整包安装 | [`fresh --archive`](#双节点新机一键离线首装) | 同一次构建的入口、完整包、校验文件及可信 SHA256 |
+| 自选 Sealos 和 Kubernetes 版本 | [`fresh --offline-dir`](#使用官方包自选版本) | 单文件入口、官方 CLI、ClusterImage、可信摘要和一份可复用的配套组件。无需重新构建 |
 | 检查已有 Master 和 Worker | `check --worker-ip <Worker私网IP>` | 单文件，已配置本项目的部署密钥和主机信任 |
 | 只安装首台 Master | `install` | 完整包，自动检查，通过后才安装 |
 | 查看集群状态 | `verify` | 完整包。加 `--k9s-ui` 核对实际 K9s 只读界面 |
@@ -23,7 +24,7 @@
 
 新机器先按空机检查。只有已经加入同一集群的节点才使用 `check --worker-ip` 或 `roundtrip`。如果预检报告 `FAIL`，先按对应处理建议修复，再执行同一条 `check`。空机仅有 IPv4 转发关闭的提醒时，安装会自动启用并复查。若后续需要双机重装，请选 Ubuntu 22.04 做首台 Master，Rocky Linux 9.0 可做 Worker。
 
-安装器从已校验的离线清单获取 Sealos CLI 目标版本，并在首装前核对实际程序。更换 CLI 时须使用一同生成的独立入口和完整包。若主机上已经有其他版本，先核实它管理的集群，避免直接覆盖。下载用的 `--version` 表示本项目的 GitHub Release 版本。
+安装器在首装前核对实际 Sealos 程序。完整包模式使用同一次构建的入口和完整包。目录模式允许独立替换 CLI 和 Kubernetes 镜像。若主机上已有其他版本，先核实它管理的集群，避免直接覆盖。`--version` 指本项目的 GitHub Release 版本。
 
 Rocky 9 如提示 `NOKEY 350d275d`，先在对应主机执行 `rpm -V rocky-gpg-keys` 和 `gpg --show-keys --with-fingerprint /etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9`。第一条需成功且没有差异，第二条显示的完整指纹需与 [Rocky 9 发布公钥](https://rockylinux.org/resources/gpg-key-info) 一致。获得系统信任库修改授权后，才可执行 `rpmkeys --import /etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9`，随后重跑预检或加节点预演。如果系统公钥文件被修改、指纹不符、签名损坏或缺少签名，请停止，重新获取可信的发行版文件并校验。预检不会自动导入密钥或跳过验签。
 
@@ -39,6 +40,46 @@ python3 k8s.py check --master-ip 192.168.7.10 --worker-ip 192.168.7.20
 - 新机还要确认没有旧集群、运行时、残留网络和端口冲突。只有单文件时先检查基础条件。离线镜像和系统依赖需到完整包目录核验。扩容新节点请用 `add-worker --plan` 或 `add-master --plan`。
 - 现有集群先核验身份。已有 K8s 和 containerd 运行时不会被当作新机残留。重装前核验主机资源，清理后在安装前再检查空机状态和端口。单独运行 `check` 不会执行清理、安装或加节点。
 - 首次安装、扩容、重装和双节点重建都自动检查，无需人工串联检查脚本。单独的 `check` 不能代替对目标 UID、备份、工作负载以及数据删除范围的确认。
+
+## 使用官方包自选版本
+
+在 **Ubuntu 22.04 x86_64 Master** 上执行一次 `fresh --offline-dir`。Worker 可用 Ubuntu 22.04 或 Rocky Linux 9.0 x86_64。两台都应是专用空机。与[完整包首装](#双节点新机一键离线首装)使用相同的 SSH 身份核验、出口隔离、Rocky 公钥检查、15 阶段验收及报告。更换版本时只需替换要变更的归档和对应校验文件。
+
+例如在 Master 上准备以下目录。示例版本可替换，`kubernetes.tar` 无需按版本重命名。
+
+```text
+/opt/kit/k8s.py
+/opt/offline/
+  sealos_5.1.1_linux_amd64.tar.gz
+  sealos_5.1.1_linux_amd64.tar.gz.sha256
+  kubernetes.tar
+  kubernetes.tar.sha256
+  sealos-addons-amd64.tar
+  sealos-addons-amd64.tar.sha256
+```
+
+1. 从 [Sealos 官方发布页](https://github.com/labring/sealos/releases) 选择 Linux amd64 CLI。保留原始 `sealos_X.Y.Z_linux_amd64.tar.gz` 文件名。安装器会核对 ELF 架构及包内程序返回的 `SealosVersion.gitVersion`。
+2. 按 [Sealos 离线安装说明](https://sealos.cn/docs/advanced/k8s/getting-started/deploy-kubernetes) 获取单个带版本标签的 `labring/kubernetes:vX.Y.Z` 集群镜像。如果已有对应的 OCI tar，直接复制。只有镜像引用时可在联网 Linux 备料机用 `sealos pull "$IMAGE"` 和 `sealos save -o kubernetes.tar "$IMAGE"` 导出。镜像需为 linux/amd64、containerd、Sealos v1beta1 rootfs，使用 `sealos.hub:5000`。脚本读取 OCI 索引、配置及内部版本，并校验所有镜像层。
+3. **配套组件任选一个来源**。可用交付的 `sealos-addons-amd64.tar`，也可直接放入 [v1.6.0 完整包](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.6.0) 的 `sealos-kit-amd64.tar` 或解压后的 `sealos-kit/` 子目录。只读取入口内置清单指定的 44 个文件，包括 Helm、四组插件及镜像、K9s、NFS 工具、Ubuntu 和 Rocky 依赖。旧入口、旧 CLI 和旧 Kubernetes 镜像不会被选中。仅有两个官方归档或增量包时，缺少完整验收所需的依赖，脚本会提示如何补齐。
+4. 从可信渠道核实入口、CLI 和镜像来源。对自行导出的镜像，在可信备料机传输前保存 `sha256sum kubernetes.tar > kubernetes.tar.sha256`。同名校验文件可写单行小写摘要或 `sha256sum` 标准输出。文件与目录须由 root 控制。也可在命令中直接指定 `--sealos-sha256` 和 `--k8s-sha256`。两种方式同时提供时必须一致。配套归档若附带同名校验文件也会核对，内部文件始终逐项按内置摘要校验。
+
+使用已验证的 Worker Ed25519 指纹设置 `WORKER_FINGERPRINT`，在 Master 准备 root 私有的初始登录密钥。IP 换成实际私网地址。加上 `--check-only` 可只运行前五阶段和清理，不安装、不导入公钥。
+
+```bash
+python3 -I -B /opt/kit/k8s.py fresh --offline-dir /opt/offline \
+  --master-ip 192.168.7.10 --worker-ip 192.168.7.20 \
+  --bootstrap-key /root/.ssh/worker-initial --host-fingerprint "$WORKER_FINGERPRINT"
+```
+
+**兼容范围**按当前组件组合筛选。Sealos 5.x 稳定版至少 5.1.0，Kubernetes 稳定版 1.32–1.35。参考 [Sealos 兼容表](https://sealos.cn/docs/advanced/k8s/getting-started/deploy-kubernetes)、[Cilium 1.19.4](https://github.com/cilium/cilium/blob/v1.19.4/Documentation/network/kubernetes/compatibility.rst)、[Ingress NGINX](https://github.com/kubernetes/ingress-nginx#supported-versions-table) 和 [Metrics Server](https://github.com/kubernetes-sigs/metrics-server#compatibility-matrix)。脚本还会按目标版本渲染四个实际 Chart。[Kubernetes 1.35](https://kubernetes.io/blog/2025/12/17/kubernetes-v1-35-release/) 要求两机均启用统一 cgroup v2。范围检查通过后仍需以本次运行的验收结果为准。
+
+| 遇到的错误 | 处理步骤 |
+| --- | --- |
+| 缺少归档或发现多个候选 | 离线目录会递归扫描。移走旧归档和增量包，只保留一套 CLI、集群镜像和组件来源 |
+| 摘要、架构或版本冲突 | 回到可信来源核对原始包、标签和校验文件，重新复制。请勿按报错文件重新生成摘要来绕过校验 |
+| 主机或依赖不满足 | 查看 `hosts.log`、`master-check.log` 和 `worker-dependencies.log`。按处理建议补齐模块、磁盘、权限或匹配的离线依赖，重新预检 |
+
+目录模式仅读取 Master 本地文件，全程不回退到网络下载。任务目录内保留 `report.md`、`state.json`、`manifest.json` 和用于后续验收、扩容的 `sealos-kit/`。请保护该私有目录和其中的 `official.lock`。验收核对实际 API Server、双机 kubelet、containerd 与 CRI，并执行 K9s 只读视图和 NFS 跨节点读写测试。此入口用于首装，不会覆盖已部署集群。原始镜像之外的集群暂不支持用现有固定摘要的清理工具执行 `remove-worker`、`reset` 或 `reinstall`。
 
 ## 双节点新机一键离线首装
 

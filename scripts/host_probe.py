@@ -123,7 +123,7 @@ def collect(ip):
                 and sshd.get("pubkeyauthentication") == "yes")
 
 
-def evaluate(facts, role, managed, minimum_stage=0):
+def evaluate(facts, role, managed, minimum_stage=0, strict=False):
     """Use the same minimums as the pinned fresh-install and reset checks."""
     f = facts
     rows = []
@@ -143,7 +143,7 @@ def evaluate(facts, role, managed, minimum_stage=0):
     if role == "reinstall":
         test(f["disk"] >= 8 * GIB, "/var/lib 重置空间 >= 8 GiB", f"{f['disk']/GIB:.1f} GiB")
     else:
-        test(f["disk"] >= 10 * GIB, "/var/lib 可用空间", f"{f['disk']/GIB:.1f} GiB，建议至少 10 GiB", True)
+        test(f["disk"] >= 10 * GIB, "/var/lib 可用空间", f"{f['disk']/GIB:.1f} GiB，至少 10 GiB", not strict)
     if minimum_stage:
         test(f["staging"] >= minimum_stage, "/var/tmp 暂存空间",
              f"{f['staging']} 字节可用，至少需要 {minimum_stage} 字节")
@@ -157,7 +157,7 @@ def evaluate(facts, role, managed, minimum_stage=0):
          (", ".join(f["missing_config"]) or "通过") if f["config"] else "无法读取内核配置",
          not f["config"])
     test(not f["tools"], "基础命令", ", ".join(f["tools"]) or "齐全")
-    test(not f["modules"], "overlay / br_netfilter", ", ".join(f["modules"]) or "已加载或可加载", True)
+    test(not f["modules"], "overlay / br_netfilter", ", ".join(f["modules"]) or "已加载或可加载", not strict)
     test(f["forward"] == "1", "IPv4 转发", f["forward"], not managed)
     test(re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", f["name"]), "主机名", f["name"])
     test(f["address"], "本机私网地址", "已匹配" if f["address"] else "地址不在本机网卡")

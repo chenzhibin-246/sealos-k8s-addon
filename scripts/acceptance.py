@@ -163,8 +163,25 @@ def coverage(pods):
     return len(current) if current and current <= reported else 0
 
 
+def node_versions(result, info, target):
+    runtime = re.search(r"(?m)^containerd \S+ v?([0-9]+\.[0-9]+\.[0-9]+)(?: |$)", result)
+    require("Kubernetes " + target in result.splitlines() and info["kubeletVersion"] == target,
+            f"kubelet 与目标 {target} 不符，请核对集群镜像及节点版本")
+    require(runtime and info["containerRuntimeVersion"] == "containerd://" + runtime[1]
+            and re.search(r"(?m)^RuntimeName:[ \t]+containerd[ \t]*$", result)
+            and re.search(r"(?m)^RuntimeVersion:[ \t]+v?" + re.escape(runtime[1]) + r"[ \t]*$", result)
+            and re.search(r"(?m)^RuntimeApiVersion:[ \t]+v1[ \t]*$", result),
+            "containerd、CRI v1 与节点上报版本不一致，请核对运行时和 CRI 端点")
+    return runtime[1]
+
+
 def components(master, worker, base=None):
-    uid, nodes = c.guard(master)
+    uid, nodes = c.guard(master, base)
+    target = c.kubernetes_image(base).rsplit(":", 1)[1]
+    require(json.loads(c.kube("get", "--raw=/version"))["gitVersion"] == target,
+            f"API Server 与目标 {target} 不符，请核对集群镜像")
+    node_info = {item["metadata"]["name"]: item["status"]["nodeInfo"] for item in items("nodes")}
+    runtimes = set()
     require(c.kube("get", "--raw=/livez") == "ok", "API livez 失败")
     c.etcd(master, nodes)
     wait_for("Helm、Pod、CSI 注册、指标", lambda: c.components(nodes), 180)
@@ -189,12 +206,17 @@ def components(master, worker, base=None):
 systemctl is-active kubelet containerd image-cri-shim
 grep -Eq '^(TCP|UDP)' /proc/net/ip_vs
 curl -q -fsS --noproxy '*' --max-time 6 http://127.0.0.1:10256/healthz
+echo
 kubelet --version
 containerd --version
 crictl version
 """
         result = remote(ip, "bash", "-ec", cmd) if ip == worker else read("bash", "-ec", cmd)
-        require("v1.33.6" in result and "1.7.29" in result, "节点组件版本不匹配")
+        runtimes.add(node_versions(result, node_info[nodes[ip]["name"]], target))
+    require(len(runtimes) == 1, "两机运行时版本不同，请核对集群镜像和系统服务")
+    runtime = runtimes.pop()
+    if c.kubernetes_image(base) == c.K8S_IMAGE:
+        require(runtime == "1.7.29", "原始完整包的 containerd 版本不匹配")
     require(any(p["metadata"]["name"] == "kube-sealos-lvscare-" + nodes[worker]["name"]
                 for p in pods), "lvscare 缺失")
     require(remote(worker, "curl", "-q", "-fsS", "--max-time", "8", "--noproxy", "*",
@@ -203,16 +225,16 @@ crictl version
     sealos = host.check_sealos_cli(read("sealos", "version"), base)
     require(read("helm", "version", "--short").split("+")[0] == "v3.21.0", "Helm 版本异常")
     require(host.digest(k9s_tool.TARGET) == k9s_tool.BINARY_SHA, "K9s 摘要不匹配")
-    return {"控制面": "Kubernetes v1.33.6，etcd、控制器、调度器、kubelet TLS、CSR 正常",
-            "节点": f"Sealos {sealos}，containerd 1.7.29，CRI、IPVS、kube-proxy 和 lvscare 正常",
+    return {"控制面": f"Kubernetes {target}，etcd、控制器、调度器、kubelet TLS、CSR 正常",
+            "节点": f"Sealos {sealos}，containerd {runtime}，CRI、IPVS、kube-proxy 和 lvscare 正常",
             "Helm v3.21.0": "，".join(f"{k} {v}" for k, v in c.RELEASES.items()),
             "Cilium / Hubble": "两端 2/2 可达", "仓库鉴权及镜像标签": registry(master),
             "Pod CPU 和内存指标": f"{counts}/{len(pods)}"}
 
 
-def runtime_images(master, worker):
+def runtime_images(master, worker, base=None):
     """Check running image IDs against the right node's local CRI and containerd inventory."""
-    _, nodes = c.guard(master)
+    _, nodes = c.guard(master, base)
     pods = scope()
     counts = {}
     for ip in (master, worker):
@@ -277,8 +299,8 @@ def ingress_readiness():
     return {"Ingress 连续复查": f"13/13 通过，最长 {max(elapsed):.3f} ms，期间没有新增告警"}
 
 
-def health(master, uid):
-    current, nodes = c.guard(master)
+def health(master, uid, base=None):
+    current, nodes = c.guard(master, base)
     require(current == uid and len(nodes) == 2, "验收期间集群身份变化")
     pods = scope()
     containers = [s for p in pods for s in p["status"]["containerStatuses"]]
