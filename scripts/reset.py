@@ -317,8 +317,7 @@ def finish(plan):
     print("reset 完成，主机已通过空环境检查，原 UID", uid, flush=True)
 
 
-def execute(ip, uid, services, preview, allow_storage=False):
-    require(re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", uid), "集群 UID 无效")
+def check_inventory(ip):
     host.files_to_send()
     k9s_tool.preflight()
     require((host.DEPS / "HOST-OS.txt").read_text().splitlines() == ["ubuntu", "22.04", "x86_64"],
@@ -327,7 +326,12 @@ def execute(ip, uid, services, preview, allow_storage=False):
     run("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o", "Dir::Etc::sourceparts=-",
         "--no-download", "--no-remove", "--no-install-recommends", "-s", "install",
         *sorted((host.DEPS / "packages").glob("*.deb")), stdout=sp.DEVNULL)
-    plan = inspect_host(ip)
+    return inspect_host(ip)
+
+
+def execute(ip, uid, services, preview, allow_storage=False):
+    require(re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", uid), "集群 UID 无效")
+    plan = check_inventory(ip)
     plan.update(identity=host.identity(ip), uid=uid, namespaces=reset_network.network_scope(services))
     cmd = reset_command(ip, uid, allow_storage)
     # Stage outside the cluster trees. Never run an unverified container binary.

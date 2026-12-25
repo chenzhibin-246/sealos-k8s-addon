@@ -125,6 +125,18 @@ def load(master, ip):
     return info
 
 
+def for_fresh(master, ip, supplied):
+    """Resolve an intentional handoff without renaming or copying any key."""
+    path = location(ip)
+    if not os.path.lexists(path):
+        require(supplied, "未找到临时重加凭据，新机请提供 --bootstrap-key")
+        return None
+    require(supplied in (None, path / "identity"), "已有临时重加凭据，请核对后省略 --bootstrap-key")
+    job = load(master, ip)
+    require(job["expires"] > time.time() + 900, "临时重加凭据已过期或即将过期，请重新核实授权")
+    return job
+
+
 def stage(info, ssh):
     path = location(info["ip"])
     if not os.path.lexists(path):

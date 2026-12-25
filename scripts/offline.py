@@ -175,9 +175,12 @@ def sealos_binary_sha(check_version=False, base=None):
                 shutil.copyfileobj(src, out)
             if check_version:
                 cli.chmod(0o700)
-                check_sealos_cli(read(cli, "version", timeout=30), base)
+                # Even "version" creates $HOME/.sealos/logs in Sealos 5.1.1.
+                # Confine both probes to the temporary extraction directory.
+                env = dict(os.environ, HOME=folder)
+                check_sealos_cli(read(cli, "version", timeout=30, env=env), base)
                 if shutil.which("sealos"):
-                    check_sealos_cli(read("sealos", "version", timeout=30), base)
+                    check_sealos_cli(read("sealos", "version", timeout=30, env=env), base)
                     require(digest(Path(shutil.which("sealos"))) == digest(cli),
                             "现有 Sealos 与选定程序摘要不符，请先核实并移走冲突的 CLI")
                 print("已核对 Sealos CLI", version, "与离线清单一致", flush=True)
@@ -642,7 +645,7 @@ def fresh_identity(ip):
 def remote_main():
     parser = argparse.ArgumentParser(description="内部节点操作，由首个 Master 调用")
     parser.add_argument("action", choices=["check", "prepare", "images", "tls", "dns-start", "dns-stop",
-                                           "fresh-id", "fresh-check", "fresh-repair"])
+                                           "fresh-id", "fresh-check", "fresh-repair", "live-deps"])
     parser.add_argument("ip", type=ipv4)
     parser.add_argument("master", type=ipv4)
     parser.add_argument("machine", nargs="?")
@@ -656,7 +659,18 @@ def remote_main():
         return
     if args.action != "check":
         require(args.machine == who["machine"], "远端机器标识变化")
-    if args.action in ("fresh-check", "fresh-repair"):
+    if args.action == "live-deps":
+        verify_files(DEPS, host=True)
+        target = read("sh", "-ec", '. /etc/os-release; printf "%s\\n" "$ID" "$VERSION_ID" "$(uname -m)"')
+        require(target == (DEPS / "HOST-OS.txt").read_text().strip(), "Worker 系统与离线依赖不匹配")
+        if target.startswith("rocky\n"):
+            rpm_packages(test=True)
+        else:
+            packages = sorted((DEPS / "packages").glob("*.deb"))
+            require(packages and target.startswith("ubuntu\n"), "未找到 Ubuntu 依赖")
+            deb_preview(packages)
+        print("Worker 在线节点离线依赖预演通过")
+    elif args.action in ("fresh-check", "fresh-repair"):
         fresh_identity(args.ip)
         files_to_send()
         preflight(args.ip, args.master, fresh=True, repair=args.action == "fresh-repair")
