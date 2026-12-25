@@ -60,8 +60,9 @@ class Mixed(unittest.TestCase):
         with patch.object(h, "DEPS", self.deps), patch.object(h.shutil, "which", return_value="tool"), \
                 patch.object(h, "read") as read, patch.object(h, "run") as run:
             read.side_effect = ["", "test.rpm: digests OK"]
-            with self.assertRaisesRegex(RuntimeError, "签名"):
-                h.rpm_packages(True)
+            with patch.object(h.sp, "run", return_value=h.sp.CompletedProcess([], 0, "digests OK")):
+                with self.assertRaisesRegex(RuntimeError, "签名"):
+                    h.rpm_packages(True)
             read.side_effect = ["a 0:1", ok, "a 0:2"]
             with self.assertRaisesRegex(RuntimeError, "拒绝替换"):
                 h.rpm_packages(False)
@@ -74,6 +75,25 @@ class Mixed(unittest.TestCase):
                 self.assertIn("--disablerepo=*", run.call_args.args)
                 self.assertIn("--setopt=localpkg_gpgcheck=True", run.call_args.args)
                 self.assertEqual("--setopt=tsflags=test" in run.call_args.args, test)
+
+    def test_rpm_nokey_guides_operator_without_importing(self):
+        with patch.object(h, "DEPS", self.deps), patch.object(h, "read", side_effect=h.sp.CalledProcessError(1, "rpmkeys")), \
+                patch.object(h.sp, "run", return_value=h.sp.CompletedProcess(
+                    [], 1, "Header V4 RSA/SHA256 Signature, key ID 350d275d: NOKEY\nPayload SHA256 digest: OK")) as cmd:
+            with self.assertRaisesRegex(RuntimeError, "NOKEY 350d275d.*21CB256A.*rpmkeys --import"):
+                h.verify_rpm_signature(self.rpm)
+            self.assertEqual(cmd.call_args.args[0], ["rpmkeys", "--checksig", "--verbose", self.rpm])
+            self.assertEqual(cmd.call_count, 1)
+
+    def test_rpm_bad_or_other_key_never_suggests_import(self):
+        for output in ["key ID 350d275d: NOKEY\nPayload SHA256 digest: BAD", "key ID 01234567: NOKEY",
+                       "key ID 350d275d: NOTTRUSTED", "no signature"]:
+            with self.subTest(output=output), patch.object(h, "DEPS", self.deps), \
+                    patch.object(h, "read", side_effect=h.sp.CalledProcessError(1, "rpmkeys")), \
+                    patch.object(h.sp, "run", return_value=h.sp.CompletedProcess([], 1, output)):
+                with self.assertRaisesRegex(RuntimeError, "禁止跳过验签") as error:
+                    h.verify_rpm_signature(self.rpm)
+                self.assertNotIn("--import", str(error.exception))
 
     def test_dns_and_idempotence(self):
         a, b = self.kit / "systemd", self.kit / "etc"

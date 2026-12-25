@@ -5,8 +5,10 @@
 | 现在要做什么 | 使用的命令 | 需要哪些文件 |
 | --- | --- | --- |
 | 先判断一台新主机能否安装 | `check` | 单文件即可。放在完整包中还能检查制品和模拟安装系统依赖 |
+| 只检查两台新机 | `fresh --check-only` | 入口和 Worker 登录信息。带上完整包可检查制品和系统依赖 |
+| 两台新机一次装完并验收 | [`fresh`](#双节点新机一键离线首装) | 同一次构建的入口、完整包、校验文件及可信 SHA256。自动预检、创建集群、加入 Worker、生成报告 |
 | 检查已有 Master 和 Worker | `check --worker-ip <Worker私网IP>` | 单文件，已配置本项目的部署密钥和主机信任 |
-| 在空白机首次安装 | `install` | 完整包，自动检查，通过后才安装 |
+| 只安装首台 Master | `install` | 完整包，自动检查，通过后才安装 |
 | 查看集群状态 | `verify` | 完整包。加 `--k9s-ui` 核对实际 K9s 只读界面 |
 | 增加节点 | `add-worker` 或 `add-master` | 完整包。加 `--plan` 可预演 |
 | 只补装 K9s | `install-k9s` | 增量包或完整包 |
@@ -18,6 +20,12 @@
 下文在首台 Master 使用 root 操作，示例地址需换成主机网卡实际配置的私网 IP。可用 `python3 k8s.py <命令> --help` 查看参数。发行包根目录只有一个 Python 文件。镜像、Chart、系统安装包和固定摘要的底层工具是配套数据，请保留目录结构。
 
 ## 先查主机条件
+
+新机器先按空机检查。只有已经加入同一集群的节点才使用 `check --worker-ip` 或 `roundtrip`。如果预检报告 `FAIL`，先按对应处理建议修复，再执行同一条 `check`。空机仅有 IPv4 转发关闭的提醒时，安装会自动启用并复查。若后续需要双机重装，请选 Ubuntu 22.04 做首台 Master，Rocky Linux 9.0 可做 Worker。
+
+安装器从已校验的离线清单获取 Sealos CLI 目标版本，并在首装前核对实际程序。更换 CLI 时须使用一同生成的独立入口和完整包。若主机上已经有其他版本，先核实它管理的集群，避免直接覆盖。下载用的 `--version` 表示本项目的 GitHub Release 版本。
+
+Rocky 9 如提示 `NOKEY 350d275d`，先在对应主机执行 `rpm -V rocky-gpg-keys` 和 `gpg --show-keys --with-fingerprint /etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9`。第一条需成功且没有差异，第二条显示的完整指纹需与 [Rocky 9 发布公钥](https://rockylinux.org/resources/gpg-key-info) 一致。获得系统信任库修改授权后，才可执行 `rpmkeys --import /etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9`，随后重跑预检或加节点预演。如果系统公钥文件被修改、指纹不符、签名损坏或缺少签名，请停止，重新获取可信的发行版文件并校验。预检不会自动导入密钥或跳过验签。
 
 ```bash
 # 新机或者已有 Master，仅检查本机
@@ -32,7 +40,35 @@ python3 k8s.py check --master-ip 192.168.7.10 --worker-ip 192.168.7.20
 - 现有集群先核验身份。已有 K8s 和 containerd 运行时不会被当作新机残留。重装前核验主机资源，清理后在安装前再检查空机状态和端口。单独运行 `check` 不会执行清理、安装或加节点。
 - 首次安装、扩容、重装和双节点重建都自动检查，无需人工串联检查脚本。单独的 `check` 不能代替对目标 UID、备份、工作负载以及数据删除范围的确认。
 
-## 新主机安装
+## 双节点新机一键离线首装
+
+适用于两台专用空机。在 Ubuntu 22.04 x86_64 Master 上用 root 运行一次。Worker 支持同版 Ubuntu 或 Rocky Linux 9.0 x86_64。两机要有独立的主机名、私网地址和 machine-id，互通 SSH，满足下文的主机和内网端口要求。每台 `/var/lib` 至少留 10 GiB，Master 任务目录另需 5 GiB，Worker 的 `/var/tmp` 还要能暂存离线制品。若已有集群、运行时、部署密钥或未完成任务，请先核对现状。`fresh` 不会调用 `remove-worker`、`reset` 或 `reinstall`。
+
+在 Master 的 `/opt/kit` 放好已验证的 `k8s.py`、`sealos-kit-amd64.tar` 和同名 `.sha256`。**入口和完整包必须来自包含 `fresh` 的同一次构建**，不能搭配旧版 v1.5.0 的完整包。无需手动解包。在 Master 准备一个已有权限登录 Worker root 的初始私钥，属主为 root，权限为 0600 或 0400。私钥留在本机。下面的 `KIT_SHA256` 是从可信渠道取得的完整包 64 位小写摘要，`WORKER_FINGERPRINT` 是从云控制台独立核实的 Worker Ed25519 主机指纹，格式为 `SHA256:…`。可在 Worker 控制台用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 查看。
+
+```bash
+python3 -I -B /opt/kit/k8s.py fresh \
+  --master-ip 192.168.7.10 --worker-ip 192.168.7.20 \
+  --bootstrap-key /root/.ssh/worker-initial --host-fingerprint "$WORKER_FINGERPRINT" \
+  --archive /opt/kit/sealos-kit-amd64.tar --sha256 "$KIT_SHA256" --isolate
+```
+
+- **仅预检**。在同一命令后加 `--check-only`，验证双机、包和依赖，随后清理暂存。不导入密钥、不追加授权、不实际启用出口规则、不安装。只查主机时还可去掉 `--archive` 和 `--sha256`。检查缺少的 Rocky 公钥时会报告 `NOKEY`，正式执行 `fresh` 时自动按下述规则修复。
+- **离线或联网备料**。`--archive` 从不回退到联网下载。包在 Worker 上时增加 `--source-on-worker`，路径改为 Worker 端绝对路径，使用已核验的 SSH 连接回传。若需要从 GitHub 备料，用 `--version vX.Y.Z` 替代 `--archive 路径`，仍要提供 `--sha256`。只有 Worker 能上网时同样可加 `--source-on-worker`。下载发生在隔离之前。
+- **公网限制**。正式执行默认开启 `--isolate`。两机需要 nftables、systemd-run 和可用的私网 SSH。只支持无默认路由或单一 IPv4 默认出口且无 IPv6 默认路由的主机。临时规则保留管理应答和内网访问，不能阻止内网代理代为访问公网。在阶段开始前、执行期间和结束时复测，退出时删除本轮规则和定时器。定时器在 45 分钟后兜底撤销，隔离失效将导致验收失败。
+- **Rocky 自动修复**。仅正式首装遇到 `NOKEY 350d275d` 时，核对系统自带公钥文件的权限、发行包归属、完整性和[官方完整指纹](https://rockylinux.org/resources/gpg-key-info)。仅用该密钥在临时库验签所有 RPM，在系统 RPM 清单的独立副本上模拟安装。全部通过才持久导入该公钥，再复验系统签名并关闭外部仓库运行 DNF 测试事务。不会联网找公钥或跳过验签。密钥被改动、依赖冲突或签名异常时停止。
+
+| 阶段 | 执行内容 |
+| --- | --- |
+| 1–2 `preflight`、`hosts` | 核验双机身份、空机状态、系统、CPU、内存、磁盘、内核、SSH、端口与 NFS 测试条件 |
+| 3–5 `archive`、`integrity`、`dependencies` | 核对归档和入口摘要、镜像清单、Sealos 版本、K9s、NFS 工具及两机系统包，预演依赖安装 |
+| 6–9 `install`、`trust`、`plan`、`add-worker` | 用 `--masters` 建立可扩容控制面，限定新部署公钥来源，预演并加入 Worker |
+| 10–12 `check`、`verify`、`components` | 复查集群与节点 UID、K9s 两个只读视图、跨节点网络、控制面、插件和各节点运行镜像 |
+| 13–15 `nfs`、`health`、`cleanup` | 临时 NFSv4.1 RWX 卷由 Master 写入、Worker 重挂读取并回收，复查 Ingress、事件、lvscare 和节点健康，清理临时资源 |
+
+无需按阶段手动运行。控制台会显示任务目录 `/opt/sealos-release/run-…`。其中的 `report.md` 是验收报告，`state.json` 记录阶段、耗时、退出码和最终结果。保留该目录中的 `sealos-kit/` 供后续运维。出现失败时先查看报告、`hosts.log` 和相关阶段日志。脚本会尝试清理临时资源并保留已发生的安装和授权变更。若首节点或加入操作已开始，请按现状核实 `resume` 或 `finish-add` 的条件，避免重复执行首装。
+
+## 单台新主机安装
 
 复制完整包和来自可信渠道的 SHA256 文件到目标机，在空目录解包。以下命令会自动检查并安装可扩容的单控制面集群。首台主机可调度工作负载，初始化使用 `--masters`，不启用 Sealos 的 `--single` 模式。
 
@@ -74,7 +110,7 @@ python3 k8s.py download --version "$VERSION" --sha256 "$SHA256" --jobs 8
 
 | 组件 | 离线版本和设置 |
 | --- | --- |
-| Sealos / Kubernetes / Helm | 5.1.1 / v1.33.6 / v3.21.0 |
+| Sealos / Kubernetes / Helm | 离线清单指定的 CLI（原始基础包为 5.1.1） / v1.33.6 / v3.21.0 |
 | [K9s](https://github.com/derailed/k9s/releases/tag/v0.60.0) | v0.60.0，首台 Master 的终端管理工具，安装到 `/usr/local/bin/k9s` |
 | Cilium | 1.19.4，Kubernetes IPAM，VXLAN，保留 kube-proxy |
 | ingress-nginx | Chart 4.15.1，hostNetwork 80/443，NodePort 30080/30443 |
@@ -151,7 +187,7 @@ python3 k8s.py add-master --master-ip "$FIRST" --ips 192.168.7.11 192.168.7.12
 
 ### 移除一个空闲 Worker
 
-仅支持本项目的专用节点、运行中的 Sealos 5.1.1 和配套 Cilium、kube-proxy IPVS、lvscare。操作会卸载该节点的 Kubernetes 和 containerd，清理节点运行时数据、CNI、BPF 和集群网络。保留 SSH 授权、系统依赖和基础转发配置，便于用原来的 `add-worker` 命令再次加入。不会删除云主机或清除 Master。先迁出业务并确认数据安全。
+仅支持本项目的专用节点。运行中的 Sealos 必须与经验证的离线清单一致，并配套 Cilium、kube-proxy IPVS、lvscare。操作会卸载该节点的 Kubernetes 和 containerd，清理节点运行时数据、CNI、BPF 和集群网络。保留 SSH 授权、系统依赖和基础转发配置，便于用原来的 `add-worker` 命令再次加入。不会删除云主机或清除 Master。先迁出业务并确认数据安全。
 
 ```bash
 python3 k8s.py remove-worker --master-ip 192.168.7.10 --ip 192.168.7.20 --plan

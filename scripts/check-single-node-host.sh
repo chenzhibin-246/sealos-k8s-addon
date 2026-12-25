@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Explicit Sealos/Kubernetes check, install, add-on and guarded reset modes.
-# Scope: Sealos v5.1.1, kubeadm baseline, and selected Kubernetes add-ons.
+# Scope: the Sealos CLI in the verified bundle, kubeadm and selected add-ons.
 set -uo pipefail
 set +x
 umask 077
@@ -17,7 +17,7 @@ MASTER_IP=""
 SSH_USER="root"
 SSH_PORT=22
 SSH_AUTH=key
-SEALOS_VERSION=5.1.1
+SEALOS_VERSION=''
 CNI=cilium
 CHECK_INGRESS=0
 CHECK_NFS=0
@@ -255,13 +255,13 @@ print_fix() {
       ;;
     SSH_AUTH)
       fix_step 1 "确认认证方式：--ssh-auth ${SSH_AUTH}。"
-      fix_note 'Sealos 5.1.1 支持私钥 --pk 和密码 --passwd。'
+      fix_note '请核对目标 Sealos 版本的 SSH 认证参数。'
       fix_step 2 '核对 sshd 的实际配置与 Match 规则。'
       fix_cmd 'sudo sshd -T | grep -E "^(permitrootlogin|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication) "'
       if [[ "$SSH_AUTH" == password ]]; then
         fix_note 'root 密码方式需要 PermitRootLogin yes，'
         fix_note '且 PasswordAuthentication yes。'
-        fix_note 'Sealos 5.1.1 仅使用 SSH password 认证。'
+        fix_note '请核对 SSH password 认证条件。'
         fix_step 3 '核对 root 账号是否有可用密码。'
         fix_cmd 'sudo passwd -S root'
         fix_note '显示 L、LK 或 NP 时，按管理策略设置 root 密码。'
@@ -315,11 +315,8 @@ print_fix() {
         fix_step 2 '确认命令路径及运行错误。'
         fix_cmd 'command -v containerd'
         fix_note '此状态需查明来源，不能据此判定已可安装。'
-      elif [[ "$SEALOS_VERSION" == 5.1.1 ]]; then
-        fix_step 2 'Sealos 5.1.1 新建集群会拒绝'
-        fix_note '已安装的 containerd。'
       else
-        fix_step 2 '按目标 Sealos 版本核对其运行时检查。'
+        fix_step 2 '本安装流程要求无预装 containerd 的空机。'
       fi
       fix_step 3 '若属于运行中集群，保留现有服务。'
       fix_note '全新创建请改用空白主机或走迁移审批。'
@@ -651,7 +648,7 @@ prompt_ssh_password() {
   printf '\n' >/dev/tty
   [[ -n "$SSH_PASSWORD" ]] || op_fail 'root SSH 密码不能为空。' \
     '重新执行并输入实际密码。'
-  op_line WARN 'Sealos 5.1.1 的 --passwd 可能暴露在本机进程参数和 Clusterfile 中。'
+  op_line WARN 'Sealos 的 --passwd 可能暴露在本机进程参数和 Clusterfile 中。'
 }
 
 redact_password_stream() {
@@ -774,8 +771,30 @@ chart_metadata() {
 
 sealos_cli_version() {
   "$1" version 2>/dev/null |
-    sed -n '/^SealosVersion:/,$ {s/^[[:space:]]*gitVersion:[[:space:]]*//p;}' |
-    head -n 1
+    awk '/^SealosVersion:/{inside=1; next} /^[^[:space:]]/{inside=0}
+         inside && $1=="gitVersion:" && NF==2 {sub(/^v/,"",$2); print $2}'
+}
+
+resolve_sealos_archive() {
+  local manifest line pattern found=0 expected='' file='' actual
+  manifest="$(dirname "$BUNDLE_DIR")/SHA256SUMS"
+  [[ -f "$manifest" && ! -L "$manifest" ]] ||
+    op_fail '缺少受信的离线清单。' '请重新校验并解压完整包。'
+  pattern='^([a-f0-9]{64})  offline-bundle/bin/(sealos_([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?)_linux_amd64\.tar\.gz)$'
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *offline-bundle/bin/sealos_* ]] || continue
+    [[ "$line" =~ $pattern && "$found" == 0 ]] ||
+      op_fail 'Sealos 清单条目无效或不唯一。' '请使用同一构建产生的完整包。'
+    expected="${BASH_REMATCH[1]}"
+    file="${BASH_REMATCH[2]}"
+    SEALOS_VERSION="${BASH_REMATCH[3]}"
+    found=1
+  done < "$manifest"
+  [[ "$found" == 1 && -f "$BUNDLE_DIR/bin/$file" && ! -L "$BUNDLE_DIR/bin/$file" ]] ||
+    op_fail '未找到清单指定的 Sealos 客户端。' '请核对完整包。'
+  actual="$(sha256sum "$BUNDLE_DIR/bin/$file")" || op_fail '无法读取 Sealos 客户端。' '请检查文件权限。'
+  [[ "${actual%% *}" == "$expected" ]] ||
+    op_fail 'Sealos 客户端 SHA256 不匹配。' '请重新校验完整包。'
 }
 
 finalize_new_cluster() {
@@ -884,18 +903,19 @@ install_k8s_main() {
       '在 amd64 主机运行，或另准备同架构的完整离线包。'
 
   require_bundle
-  sealos_archive="$BUNDLE_DIR/bin/sealos_5.1.1_linux_amd64.tar.gz"
+  resolve_sealos_archive
+  sealos_archive="$BUNDLE_DIR/bin/sealos_${SEALOS_VERSION}_linux_amd64.tar.gz"
   image_tar="$(bundle_image_file kubernetes-v1.33.6.tar sealos-images/kubernetes-v1.33.6.tar)"
   require_file "$sealos_archive"
   tar -tzf "$sealos_archive" 2>/dev/null | grep -Fx sealos >/dev/null ||
-    op_fail "Sealos 压缩包损坏：$sealos_archive" '重新准备 5.1.1 linux/amd64 压缩包。'
+    op_fail "Sealos 压缩包损坏：$sealos_archive" '重新准备清单指定的 linux/amd64 压缩包。'
   require_oci_ref "$image_tar" "$K8S_IMAGE_REF"
   require_cluster_image_amd64 "$image_tar"
   require_ssh_login
 
   op_line INFO '执行全新安装前的只读主机检测。'
   bash "${BASH_SOURCE[0]}" check --master-ip "$MASTER_IP" \
-    --sealos-version 5.1.1 --ssh-user "$SSH_USER" \
+    --sealos-version "$SEALOS_VERSION" --ssh-user "$SSH_USER" \
     --ssh-port "$SSH_PORT" --ssh-auth "$SSH_AUTH" --cni cilium \
     --ingress-hostnetwork --check-nfs ||
     op_fail '主机预检有 FAIL，未开始 Sealos 安装。' \
@@ -911,10 +931,10 @@ install_k8s_main() {
   tar -xzf "$sealos_archive" -C "$candidate_dir" sealos ||
     op_fail '解压 Sealos CLI 失败。' '核对离线压缩包完整性。'
   sealos_bin="$candidate_dir/sealos"
-  [[ "$(sealos_cli_version "$sealos_bin")" == 5.1.1 ]] ||
-    op_fail '离线包中的 Sealos CLI 版本不是 5.1.1。' '核对版本后重试。'
+  [[ "$(sealos_cli_version "$sealos_bin")" == "$SEALOS_VERSION" ]] ||
+    op_fail "离线包中的 Sealos CLI 版本与清单 $SEALOS_VERSION 不符。" '核对版本后重试。'
   if command -v sealos >/dev/null 2>&1; then
-    [[ "$(sealos_cli_version "$(command -v sealos)")" == 5.1.1 ]] ||
+    [[ "$(sealos_cli_version "$(command -v sealos)")" == "$SEALOS_VERSION" ]] ||
       op_fail '主机已有其他版本 Sealos CLI，停止安装。' \
         '先核对现有 CLI 及其集群用途，避免覆盖。'
     sealos_bin="$(command -v sealos)"
@@ -923,7 +943,7 @@ install_k8s_main() {
       op_fail '安装 Sealos CLI 失败。' '核对 /usr/local/bin 权限与空间。'
     sealos_bin=/usr/local/bin/sealos
   fi
-  op_line PASS 'Sealos 5.1.1 CLI 已就绪。'
+  op_line PASS "Sealos $SEALOS_VERSION CLI 已就绪。"
   "$sealos_bin" load -i "$image_tar" ||
     op_fail 'Sealos 导入 Kubernetes 集群镜像失败。' \
       '核对镜像 tar 完整性和磁盘可用空间。'
@@ -1254,6 +1274,7 @@ reset_k8s_main() {
     op_fail '缺少 sha256sum，无法校验重装离线包。' \
       '安装 coreutils 后重试。'
   require_bundle
+  resolve_sealos_archive
   case "$BUNDLE_DIR/" in
     /var/lib/*|/etc/kubernetes/*|/etc/cni/*|/root/.sealos/*|/tmp/*)
       op_fail '离线包位于可能被重置清理的目录。' \
@@ -1274,7 +1295,7 @@ reset_k8s_main() {
         '将完整离线包解压到全新目录后重试。'
   done
   for required_file in \
-    bin/sealos_5.1.1_linux_amd64.tar.gz \
+    "bin/sealos_${SEALOS_VERSION}_linux_amd64.tar.gz" \
     bin/helm-v3.21.0-linux-amd64.tar.gz \
     charts/cilium-1.19.4.tgz \
     charts/ingress-nginx-4.15.1.tgz \
@@ -1330,12 +1351,12 @@ reset_k8s_main() {
   preflight_dir="$(mktemp -d /tmp/sealos-reset-preflight.XXXXXX)" ||
     op_fail '无法创建离线制品预检临时目录。' '核对 /tmp 空间。'
   trap "rm -rf -- $(printf '%q' "$preflight_dir")" EXIT
-  tar -xzf "$BUNDLE_DIR/bin/sealos_5.1.1_linux_amd64.tar.gz" \
+  tar -xzf "$BUNDLE_DIR/bin/sealos_${SEALOS_VERSION}_linux_amd64.tar.gz" \
     -C "$preflight_dir" sealos ||
     op_fail '无法解压离线 Sealos CLI。' '重新准备压缩包。'
   bundled_sealos="$preflight_dir/sealos"
-  [[ "$(sealos_cli_version "$bundled_sealos")" == 5.1.1 ]] ||
-    op_fail '离线 Sealos CLI 版本不是 5.1.1。' '重新准备正确版本。'
+  [[ "$(sealos_cli_version "$bundled_sealos")" == "$SEALOS_VERSION" ]] ||
+    op_fail "离线 Sealos CLI 版本与 $SEALOS_VERSION 不符。" '重新准备正确版本。'
   tar -xzf "$BUNDLE_DIR/bin/helm-v3.21.0-linux-amd64.tar.gz" \
     -C "$preflight_dir" linux-amd64/helm ||
     op_fail '无法解压离线 Helm CLI。' '重新准备压缩包。'
@@ -1408,8 +1429,8 @@ reset_k8s_main() {
       '核对 Sealos 配置中的 hosts 与 registry 主机。'
   command -v sealos >/dev/null 2>&1 || op_fail '缺少现有 Sealos CLI。' \
     '先核对现有集群的安装来源。'
-  [[ "$(sealos_cli_version "$(command -v sealos)")" == 5.1.1 ]] ||
-    op_fail '现有 Sealos CLI 不是 5.1.1，停止重置。' \
+  [[ "$(sealos_cli_version "$(command -v sealos)")" == "$SEALOS_VERSION" ]] ||
+    op_fail "现有 Sealos CLI 与 $SEALOS_VERSION 不符，停止重置。" \
       '核对当前版本对应的 reset 语法和 Clusterfile。'
   require_ssh_login
   command -v mount.nfs >/dev/null 2>&1 ||
@@ -1474,7 +1495,7 @@ reset_k8s_main() {
   touch "$audit_dir/reset.start" ||
     op_fail '无法记录 reset 开始时间。' '核对审计目录权限。'
   op_line PASS "目标集群 UID、单节点 IP、自连接、离线包及重置前清单已核对；审计目录：$audit_dir"
-  op_line INFO '开始 Sealos 5.1.1 reset；此操作会删除整个 default 集群。'
+  op_line INFO "开始 Sealos $SEALOS_VERSION reset。此操作会删除整个 default 集群。"
   if [[ "$SSH_AUTH" == password ]]; then
     prompt_ssh_password
     if ! sealos reset --cluster default --force --user root \
@@ -1495,7 +1516,7 @@ reset_k8s_main() {
         '检查 Sealos 输出与审计目录；不要直接删除目录。'
   fi
 
-  # Sealos 5.1.1 may log cleanup failures yet return zero. Verify the host.
+  # The CLI may log cleanup failures yet return zero. Verify the host.
   sleep 3
   if kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw=/readyz \
        >/dev/null 2>&1; then
@@ -1597,7 +1618,7 @@ while (($#)); do
   esac
 done
 
-if [[ ! "$SEALOS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ||
+if [[ -n "$SEALOS_VERSION" && ! "$SEALOS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ||
       ! "$SSH_PORT" =~ ^[0-9]+$ ]] ||
    ((SSH_PORT<1 || SSH_PORT>65535)) ||
    [[ ! "$SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ||
@@ -1609,7 +1630,7 @@ if [[ ! "$SEALOS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ||
 fi
 
 printf 'Sealos/Kubernetes 全新安装主机预检（只读）\n'
-printf '目标 Sealos: %s；CNI: %s\n' "$SEALOS_VERSION" "$CNI"
+printf '目标 Sealos: %s；CNI: %s\n' "${SEALOS_VERSION:-未指定，按空机条件检查}" "$CNI"
 printf 'SSH 认证方式: %s；用户: %s；端口: %s\n' "$SSH_AUTH" "$SSH_USER" "$SSH_PORT"
 printf '附加检查: hostNetwork Ingress=%s，NFS=%s\n' "$CHECK_INGRESS" "$CHECK_NFS"
 
@@ -1890,7 +1911,7 @@ if command -v sshd >/dev/null 2>&1; then
       if [[ "$permitrootlogin" != yes ]]; then
         report FAIL "sshd 的 PermitRootLogin=${permitrootlogin:-未知}，不允许 root 密码认证。" SSH_AUTH
       elif [[ "$passwordauthentication" != yes ]]; then
-        report FAIL 'sshd 未开放 SSH password 认证；Sealos 5.1.1 不使用 keyboard-interactive。' SSH_AUTH
+        report FAIL 'sshd 未开放 SSH password 认证，请使用密钥认证。' SSH_AUTH
       else
         report WARN 'sshd 允许 root 密码认证；实际凭据与私网链路仍需 SSH 自连接验证。' SSH_AUTH
       fi
@@ -1949,11 +1970,7 @@ if command -v containerd >/dev/null 2>&1; then
     if [[ "$runtime_version" =~ (v[0-9]+\.[0-9]+\.[0-9]+) ]]; then
       runtime_display="${BASH_REMATCH[1]}"
     fi
-    if [[ "$SEALOS_VERSION" == 5.1.1 ]]; then
-      report FAIL "已安装 containerd ${runtime_display}；Sealos 5.1.1 新建集群会阻断。" CONTAINERD
-    else
-      report WARN "已安装 containerd ${runtime_display}；目标 Sealos 版本的处理需另核对。" CONTAINERD
-    fi
+    report FAIL "已安装 containerd ${runtime_display}，本流程要求空机。" CONTAINERD
   else
     report WARN '发现 containerd 命令，但 --version 未成功；需核对安装残留。' CONTAINERD version_failed
   fi
@@ -1977,9 +1994,6 @@ if command -v sealos >/dev/null 2>&1; then
   report INFO "已安装 Sealos CLI：${sealos_version:-版本未读到}。"
 else
   report INFO '尚未安装 Sealos CLI；主机预检不要求预装。'
-fi
-if [[ "$SEALOS_VERSION" != 5.1.1 ]]; then
-  report WARN "containerd 阻断规则按 Sealos 5.1.1 核实；目标版本 $SEALOS_VERSION 需单独确认。" SEALOS_VERSION
 fi
 
 if [[ -n "$listeners" ]]; then

@@ -156,9 +156,9 @@ def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=F
     name = target["name"]
     print("集群 UID", uid, "目标 Worker", address, name, "Node UID", target["uid"], flush=True)
     require(not c.get("node", name)["spec"].get("unschedulable"), "节点已被其他操作封锁")
-    require(KEY.is_file() and KEY.resolve() == KEY and KEY.stat().st_mode & 0o077 == 0 and
-            re.search(r"^\s+gitVersion: 5\.1\.1$", read("sealos", "version"), re.M),
-            "需要原部署密钥及 Sealos 5.1.1")
+    require(KEY.is_file() and KEY.resolve() == KEY and KEY.stat().st_mode & 0o077 == 0,
+            "需要原部署密钥")
+    c.host.check_sealos_cli(read("sealos", "version"))
     pods = scope(target)
     c.verify(master)
     folder = read(*c.ssh(address, ["mktemp", "-d", "/var/tmp/sealos-join.XXXXXXXXXX"]))
@@ -191,7 +191,7 @@ def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=F
         call(job, "recheck")
         record(job)
         with tempfile.TemporaryFile() as confirm:
-            # Sealos 5.1.1 prompts for the verified first master hostname.
+            # Only answer the prompt for the verified first master hostname.
             confirm.write((nodes[master]["name"] + "\n").encode("ascii"))
             confirm.seek(0)
             run(*cmd, stdin=confirm, sealos_log=True)

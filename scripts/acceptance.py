@@ -1,4 +1,4 @@
-"""Read-only gates and acceptance probes for the two-node round trip."""
+"""Read-only checks for two-node installation and replacement workflows."""
 import base64
 import datetime as dt
 import http.client
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess as sp
+import time
 from urllib.parse import quote
 
 import cluster as c
@@ -162,7 +163,7 @@ def coverage(pods):
     return len(current) if current and current <= reported else 0
 
 
-def components(master, worker):
+def components(master, worker, base=None):
     uid, nodes = c.guard(master)
     require(c.kube("get", "--raw=/livez") == "ok", "API livez 失败")
     c.etcd(master, nodes)
@@ -199,14 +200,81 @@ crictl version
     require(remote(worker, "curl", "-q", "-fsS", "--max-time", "8", "--noproxy", "*",
                    "--cacert", c.CA, "https://apiserver.cluster.local:6443/readyz") == "ok",
             "Worker 访问控制面失败")
-    require(re.search(r"gitVersion:\s+5\.1\.1\b", read("sealos", "version"))
-            and read("helm", "version", "--short").split("+")[0] == "v3.21.0", "工具版本异常")
+    sealos = host.check_sealos_cli(read("sealos", "version"), base)
+    require(read("helm", "version", "--short").split("+")[0] == "v3.21.0", "Helm 版本异常")
     require(host.digest(k9s_tool.TARGET) == k9s_tool.BINARY_SHA, "K9s 摘要不匹配")
     return {"控制面": "Kubernetes v1.33.6，etcd、控制器、调度器、kubelet TLS、CSR 正常",
-            "节点": "Sealos 5.1.1，containerd 1.7.29，CRI、IPVS、kube-proxy 和 lvscare 正常",
+            "节点": f"Sealos {sealos}，containerd 1.7.29，CRI、IPVS、kube-proxy 和 lvscare 正常",
             "Helm v3.21.0": "，".join(f"{k} {v}" for k, v in c.RELEASES.items()),
             "Cilium / Hubble": "两端 2/2 可达", "仓库鉴权及镜像标签": registry(master),
             "Pod CPU 和内存指标": f"{counts}/{len(pods)}"}
+
+
+def runtime_images(master, worker):
+    """Check running image IDs against the right node's local CRI and containerd inventory."""
+    _, nodes = c.guard(master)
+    pods = scope()
+    counts = {}
+    for ip in (master, worker):
+        def local(*argv):
+            return read(*argv, timeout=35) if ip == master else remote(ip, *argv)
+
+        table = local("ctr", "-n", "k8s.io", "images", "list")
+        registered = {cols[2] for row in table.splitlines() if len(cols := row.split()) >= 3
+                      and re.fullmatch("sha256:[0-9a-f]{64}", cols[2])}
+        require(registered, f"{ip} 缺少 containerd k8s.io 镜像清单")
+        for image in json.loads(local("crictl", "images", "-o", "json"))["images"]:
+            registered.add(image["id"])
+            registered.update(s.split("@")[-1] for s in image.get("repoDigests") or [])
+        count = 0
+        for pod in pods:
+            if pod["spec"]["nodeName"] != nodes[ip]["name"]:
+                continue
+            for status in pod["status"]["containerStatuses"]:
+                image_id = status["imageID"].split("@")[-1].split("://")[-1]
+                require(status["ready"] and status["state"].get("running") is not None
+                        and image_id and image_id in registered, f"{ip} 运行镜像未匹配 {status['name']}")
+                print("运行镜像", ip, status["image"], image_id, flush=True)
+                count += 1
+        require(count, f"{ip} 未发现运行中的系统容器")
+        counts[ip] = count
+    return {"运行容器镜像": "，".join(f"{k} 已核对 {v} 个容器" for k, v in counts.items())}
+
+
+def ingress_readiness():
+    """Repeat the controller's actual HTTP readiness probe and detect new Warning events."""
+    ns = "ingress-nginx"
+    pods = [p for p in items("pods", "-n", ns)
+            if p["metadata"]["name"].startswith("ingress-nginx-controller-")]
+    require(len(pods) == 1, "预期一个 Ingress Controller")
+    pod = pods[0]
+    name, uid = pod["metadata"]["name"], pod["metadata"]["uid"]
+    ip = pod["status"]["podIP"]
+    probe = pod["spec"]["containers"][0]["readinessProbe"]
+    http = probe["httpGet"]
+    require(http["path"] == "/healthz" and http["port"] == 10254 and http.get("scheme", "HTTP") == "HTTP"
+            and ip in c.inventory(), "Ingress 健康检查地址不匹配")
+
+    def warnings():
+        return sum(e.get("count") or 1 for e in items("events", "-n", ns, "--field-selector", "type=Warning")
+                   if e["involvedObject"].get("uid") == uid)
+
+    before = warnings()
+    elapsed = []
+    for i in range(13):
+        if i:
+            time.sleep(10)
+        code, seconds = read("curl", "-q", "-sS", "--noproxy", "*", "--max-time",
+                             str(probe.get("timeoutSeconds", 1)), "-o", "/dev/null",
+                             "-w", "%{http_code} %{time_total}", f"http://{ip}:10254/healthz").split()
+        current = c.get("-n", ns, "pod", name)
+        require(code == "200" and current["metadata"]["uid"] == uid
+                and all(s["ready"] for s in current["status"]["containerStatuses"]),
+                "Ingress 探针异常或控制器已变化")
+        elapsed.append(float(seconds) * 1000)
+        print("Ingress healthz", i + 1, code, "ms", round(elapsed[-1], 3), flush=True)
+    require(warnings() == before, "Ingress 就绪探针复查出现新告警，请检查 Controller 事件")
+    return {"Ingress 连续复查": f"13/13 通过，最长 {max(elapsed):.3f} ms，期间没有新增告警"}
 
 
 def health(master, uid):

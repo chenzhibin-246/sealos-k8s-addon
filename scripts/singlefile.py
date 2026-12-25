@@ -1,13 +1,19 @@
 """Reproducible customer CLI. The build tree keeps the implementation testable."""
+import hashlib
 from pathlib import Path
+import re
+import shutil
+import tarfile
+
+import offline as host
 
 SOURCE = Path(__file__).resolve().parent
 # Standard-library-only modules in dependency order. No sources read from the
 # customer's working directory, no zip extraction and no generated .py files.
-LIBS = ("offline", "host_probe", "k9s_tool", "profiles", "access", "rejoin",
-        "reset_network", "reset", "storage_check", "cluster", "acceptance", "removal")
+LIBS = ("offline", "rocky", "host_probe", "k9s_tool", "profiles", "access", "rejoin",
+        "reset_network", "reset", "storage_check", "cluster", "acceptance", "removal", "roundtrip")
 BUNDLED = tuple(name + ".py" for name in LIBS) + (
-    "worker.py", "fetch-kit.py", "roundtrip.py", "nfs-fixture.sh", "egress-check.sh")
+    "worker.py", "fetch-kit.py", "fresh.py", "nfs-fixture.sh", "egress-check.sh")
 
 TEMPLATE = '''#!/usr/bin/env python3
 """Kubernetes 离线部署。直接执行 python3 k8s.py 查看中文使用说明。"""
@@ -21,6 +27,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
+  新机双节点首装    fresh          python3 k8s.py fresh --help  （加 --check-only 仅预检）
   空白主机首次安装  install        python3 k8s.py install --master-ip 192.168.7.10
   查看集群与 K9s    verify         python3 k8s.py verify --master-ip 192.168.7.10 --k9s-ui
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
@@ -51,7 +58,7 @@ def start():
     entry = Path(__file__).resolve()
     action = sys.argv[1]
     # The two private actions are used only on staged nodes over SSH.
-    dispatch = {"download": "fetch-kit", "roundtrip": "roundtrip",
+    dispatch = {"download": "fetch-kit", "roundtrip": "roundtrip", "fresh": "fresh",
                 "_join": "offline", "_remove": "worker"}
     target = dispatch.get(action, "cluster")
     if action in dispatch:
@@ -59,12 +66,14 @@ def start():
         sys.argv[0] = "k8s.py " + action
     sys.dont_write_bytecode = True
     for name in LIBRARIES:
+        if name == "roundtrip" and target != "fresh":
+            break
         module = ModuleType(name)
         module.__file__ = str(entry.parent / "scripts" / (name + ".py"))
         module.__dict__.update(__entry__=entry, __embedded__=FILES)
         sys.modules[name] = module
         exec(compile(FILES[name + ".py"], module.__file__, "exec"), module.__dict__)
-        if name == "offline" and target in ("fetch-kit", "offline"):
+        if name == "rocky" and target in ("fetch-kit", "offline"):
             break
         if name == "reset_network" and target == "worker":
             break
@@ -89,8 +98,61 @@ def literal(text):
     return "(\n" + "".join("    " + repr(line) + "\n" for line in text.splitlines(True)) + ")"
 
 
-def render():
+def add_sealos_options(parser):
+    parser.add_argument("--sealos-archive", type=Path,
+                        help="替换完整包中的 CLI，使用 sealos_<版本>_linux_amd64.tar.gz")
+    parser.add_argument("--sealos-sha256", help="从可信渠道独立取得的新 CLI 归档 SHA256")
+
+
+def base_profile(archive=None, sha256=None):
+    """Derive pins only from reviewed build inputs. Never trust a customer directory."""
+    reference = (SOURCE.parent / "sealos-k8s-offline/SHA256SUMS").read_bytes()
+    host.require(hashlib.sha256(reference).hexdigest() == host.MANIFEST, "原始基础清单不匹配")
+    text = reference.decode("ascii")
+    old_sha, old_name, _ = host.sealos_entry(text)
+    host.require((archive is None) == (sha256 is None),
+                 "--sealos-archive 和 --sealos-sha256 必须同时指定")
+    if archive is not None:
+        match = re.fullmatch(host.SEALOS_NAME, archive.name)
+        host.require(match and re.fullmatch("[0-9a-f]{64}", sha256), "Sealos 文件名或摘要格式错误")
+        host.require(archive.is_file() and not archive.is_symlink() and host.digest(archive) == sha256,
+                     "Sealos 归档 SHA256 不匹配")
+        with tarfile.open(archive, "r:gz") as tar:
+            entries = [m for m in tar if m.name == "sealos"]
+            host.require(len(entries) == 1 and entries[0].isfile() and entries[0].mode & 0o111
+                         and not entries[0].mode & 0o6000, "归档需要唯一、可执行的常规文件 sealos")
+        text = text.replace(old_sha + "  " + old_name, sha256 + "  offline-bundle/bin/" + archive.name)
+    pins = [host.MANIFEST] if text == reference.decode("ascii") else []
+    checker = host.digest(SOURCE / "check-single-node-host.sh")
+    text, count = re.subn(r"^[a-f0-9]{64}  check-single-node-host\.sh$",
+                          checker + "  check-single-node-host.sh", text, flags=re.M)
+    host.require(count == 1, "基础清单缺少主机检测脚本")
+    pins.append(hashlib.sha256(text.encode("ascii")).hexdigest())
+    return text, pins
+
+
+def stage_base(base, profile, archive=None):
+    """Only modify the builder's private, verified copy of the legacy base."""
+    host.verify_files(base)
+    text, pins = profile
+    old = base / host.sealos_entry((base / "SHA256SUMS").read_text())[1]
+    sha, path, _ = host.sealos_entry(text)
+    if archive is not None:
+        old.unlink()
+        with archive.open("rb") as src, (base / path).open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    host.require(host.digest(base / path) == sha, "复制后的 Sealos 摘要不匹配")
+    shutil.copyfile(SOURCE / "check-single-node-host.sh", base / "check-single-node-host.sh")
+    host.require(host.digest(base / "check-single-node-host.sh") + "  check-single-node-host.sh\n" in text,
+                 "复制后的主机检测脚本摘要不匹配")
+    (base / "SHA256SUMS").write_text(text, encoding="ascii")
+    host.require(host.digest(base / "SHA256SUMS") == pins[-1], "构建清单与单文件入口不匹配")
+
+
+def render(profile=None):
+    _, pins = profile or base_profile()
     files = {name: (SOURCE / name).read_text(encoding="utf-8") for name in BUNDLED}
+    files["base.pins"] = "\n".join(pins) + "\n"
     lines = [f"    {name!r}: {literal(data)}," for name, data in files.items()]
     source = TEMPLATE.replace("@LIBS@", repr(LIBS)).replace("@FILES@", "\n".join(lines))
     compile(source, "k8s.py", "exec")
@@ -99,11 +161,14 @@ def render():
 
 if __name__ == "__main__":
     import argparse
-    import hashlib
     parser = argparse.ArgumentParser(description="生成客户单文件入口，无需离线镜像")
+    add_sealos_options(parser)
     parser.add_argument("-o", "--output", type=Path, required=True)
     args = parser.parse_args()
+    try:
+        data = render(base_profile(args.sealos_archive, args.sealos_sha256))
+    except (OSError, RuntimeError, tarfile.TarError) as exc:
+        parser.error(str(exc))
     with args.output.open("xb") as out:
-        data = render()
         out.write(data)
     print(hashlib.sha256(data).hexdigest(), " ", args.output.name, sep="")

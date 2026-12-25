@@ -113,7 +113,7 @@ class Standalone(unittest.TestCase):
             entry = Path(folder)/"k8s.py"
             entry.write_bytes(self.script)
             actions = ("check install resume verify install-k9s add-master add-worker "
-                       "finish-add remove-worker reset reinstall download roundtrip _join").split()
+                       "finish-add remove-worker reset reinstall download roundtrip fresh _join").split()
             for action in [None] + actions:
                 with self.subTest(action=action):
                     args = [action, "--help"] if action else []

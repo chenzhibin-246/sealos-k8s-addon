@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -114,16 +115,78 @@ def digest(path):
     return h.hexdigest()
 
 
+SEALOS_NAME = r"sealos_([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)_linux_amd64\.tar\.gz"
+
+
+def sealos_entry(manifest):
+    """Read a single, exact client pin from an already trusted manifest."""
+    lines = [s for s in manifest.splitlines() if "offline-bundle/bin/sealos_" in s]
+    require(len(lines) == 1, "离线清单必须包含且仅包含一个 Sealos Linux amd64 客户端")
+    match = re.fullmatch(r"([0-9a-f]{64})  (offline-bundle/bin/" + SEALOS_NAME + ")", lines[0])
+    require(match, "Sealos 归档名称或 SHA256 格式错误")
+    return match.groups()  # SHA256, path relative to base, version
+
+
+def sealos_version(base=None):
+    """Resolve at run time, including when the launcher lives outside the extracted kit."""
+    return sealos_entry(trusted_manifest((base or BASE) / "SHA256SUMS"))[2]
+
+
+def check_sealos_cli(output, base=None):
+    expected = sealos_version(base)
+    # Other sections (e.g. kubernetes) can also have a gitVersion field.
+    values = []
+    inside = False
+    for line in output.splitlines():
+        if line and not line[0].isspace():
+            inside = line.rstrip() == "SealosVersion:"
+        elif inside and line.strip().startswith("gitVersion:"):
+            values.append(line.split(":", 1)[1].strip().removeprefix("v"))
+    require(values == [expected], f"Sealos CLI 版本不匹配，需要 {expected}，请核对离线包和已安装版本")
+    return expected
+
+
+def trusted_manifest(manifest):
+    pins = EMBEDDED["base.pins"].splitlines() if EMBEDDED is not None else [MANIFEST]
+    require(not manifest.is_symlink() and manifest.is_file(), "缺少常规文件 SHA256SUMS")
+    text = manifest.read_bytes()
+    require(hashlib.sha256(text).hexdigest() in pins, "离线包清单不匹配，请使用同一构建的完整包和入口")
+    return text.decode("ascii")
+
+
+def sealos_binary_sha(check_version=False, base=None):
+    """Compute reset ownership from the trusted package, never from the installed CLI."""
+    base = base or BASE
+    sha, name, version = sealos_entry(trusted_manifest(base / "SHA256SUMS"))
+    path = base / name
+    require(path.resolve() == base.resolve() / name
+            and path.is_file() and digest(path) == sha, "Sealos 版本或归档摘要错误")
+    with tarfile.open(path, "r:gz") as tar:
+        entries = [m for m in tar if m.name == "sealos"]
+        require(len(entries) == 1 and entries[0].isfile() and entries[0].mode & 0o111
+                and not entries[0].mode & 0o6000, "Sealos CLI 归档文件异常")
+        with tar.extractfile(entries[0]) as src, tempfile.TemporaryDirectory() as folder:
+            cli = Path(folder) / "sealos"
+            with cli.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            if check_version:
+                cli.chmod(0o700)
+                check_sealos_cli(read(cli, "version", timeout=30), base)
+                if shutil.which("sealos"):
+                    check_sealos_cli(read("sealos", "version", timeout=30), base)
+                print("已核对 Sealos CLI", version, "与离线清单一致", flush=True)
+            return digest(cli)
+
+
 def verify_files(folder, host=False):
     manifest = folder / "SHA256SUMS"
     if folder.is_symlink():
         require(not host and folder.resolve() == Path("/opt/sealos-k8s-offline"),
                 "只允许指向原始 /opt/sealos-k8s-offline 目录")
     require(not manifest.is_symlink(), "清单不能为符号链接")
-    if not host:
-        require(digest(manifest) == MANIFEST, "v1.0.0 离线包清单不匹配")
+    content = manifest.read_text() if host else trusted_manifest(manifest)
     names = []
-    for line in manifest.read_text().splitlines():
+    for line in content.splitlines():
         match = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9_./%+~-]+)", line)
         require(match, f"清单格式错误 {manifest}")
         sha, name = match.groups()
@@ -210,15 +273,24 @@ def clean_host():
 
 
 def host_check(ip, final=False):
-    run("bash", CHECK, "check", "--master-ip", ip, "--sealos-version", "5.1.1",
+    run("bash", CHECK, "check", "--master-ip", ip, "--sealos-version", sealos_version(),
         "--ssh-user", "root", "--ssh-port", "22", "--ssh-auth", "key",
         "--cni", "cilium", "--ingress-hostnetwork", *(["--check-nfs"] if final else []))
 
 
-def preflight(ip, master=None):
+def preflight(ip, master=None, *, fresh=False, repair=False):
     who = identity(ip)
     clean_host()
+    if not master:
+        sealos_binary_sha(check_version=True)
     host_check(ip)
+    if master:
+        resolver()
+        require(not os.path.lexists(DNS_DROPIN), "已存在同名 kubelet DNS 配置，停止扩容")
+        # The API server and registry do not exist until after initial install.
+        for port in ((22,) if fresh else (6443, 5000)):
+            with socket.create_connection((ipv4(master), port), timeout=6):
+                print(f"已连接首台控制面 {master}:{port}")
     run("bash", BASE / "install-host-packages-offline.sh", "--check", DEPS)
     debs = sorted((DEPS / "packages").glob("*.deb"))
     if debs:
@@ -226,30 +298,76 @@ def preflight(ip, master=None):
             "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
             "--no-install-recommends", "-s", "install", *debs)
     else:
-        rpm_packages(test=True)
-    if master:
-        resolver()
-        require(not os.path.lexists(DNS_DROPIN), "已存在同名 kubelet DNS 配置，停止扩容")
-        for port in (6443, 5000):
-            with socket.create_connection((ipv4(master), port), timeout=6):
-                print(f"已连接首台控制面 {master}:{port}")
+        try:
+            rpm_packages(test=True)
+        except MissingRockyKey:
+            if not (master and fresh and repair):
+                raise
+            from rocky import repair_key
+            repair_key()
+            # The system trust store must now pass the original verification
+            # and the complete offline DNF test, without any bypass flags.
+            rpm_packages(test=True)
+            print("Rocky 9 官方公钥已修复，系统验签和 DNF 事务模拟通过", flush=True)
     return who
+
+
+class MissingRockyKey(RuntimeError):
+    """The only signature failure eligible for unattended fresh-host repair."""
+
+
+def verify_rpm_signature(path):
+    try:
+        sig = read("rpmkeys", "--checksig", path, env={**os.environ, "LC_ALL": "C"})
+    except sp.CalledProcessError:
+        sig = ""
+    if sig.endswith("digests signatures OK"):
+        return
+    # The short report combines NOKEY, BAD and unsigned packages. Only offer
+    # vendor trust setup for an intact package with the expected signing key.
+    check = sp.run(["rpmkeys", "--checksig", "--verbose", path], text=True,
+                   env={**os.environ, "LC_ALL": "C"}, stdout=sp.PIPE, stderr=sp.STDOUT)
+    details = check.stdout or ""
+    key = "/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+    if (re.search(r"key ID (?:702d426d)?350d275d:\s*NOKEY\b", details, re.I)
+            and not re.search(r"\b(?:BAD|FAILED|NOT OK|NOTTRUSTED)\b", details, re.I)
+            and (DEPS / "HOST-OS.txt").read_text().splitlines()[:2] == ["rocky", "9.0"]):
+        raise MissingRockyKey(
+            f"RPM 签名校验失败 {path.name}，NOKEY 350d275d。请在目标机执行 rpm -V rocky-gpg-keys "
+            f"和 gpg --show-keys --with-fingerprint {key}，对照 https://rockylinux.org/resources/gpg-key-info "
+            "核对完整指纹 21CB256AE16FC54C6E652949702D426D350D275D。仅当文件完整、指纹一致且获准修改信任库时，"
+            f"执行 rpmkeys --import {key}，再运行原预检。脚本未导入密钥。")
+    raise RuntimeError(f"RPM 缺少可信签名或文件损坏 {path.name}。请执行 rpmkeys --checksig --verbose "
+                       f"{path}，核对来源、发行版、SHA256 与签名并更换异常文件，禁止跳过验签。")
+
+
+RPM_SPEC = "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}"
+
+
+def rpm_inventory(*options):
+    return set(read("rpm", *options, "-qa", "--qf", RPM_SPEC + "\\n").splitlines())
+
+
+def rpm_pending(packages, verify, *, installed=None, query_db=None):
+    if installed is None:
+        installed = rpm_inventory()
+    names = {s.split()[0] for s in installed}
+    options = ["--dbpath", query_db] if query_db else []
+    new = []
+    for path in packages:
+        verify(path)
+        spec = read("rpm", *options, "-qp", "--qf", RPM_SPEC, path)
+        if spec not in installed:
+            require(spec.split()[0] not in names, f"拒绝替换现有系统包，请匹配目标镜像 {spec}")
+            new.append(path)
+    return new
 
 
 def rpm_packages(test):
     verify_files(DEPS, host=True)
     packages = sorted((DEPS / "packages").glob("*.rpm"))
     require(packages and shutil.which("rpmkeys") and shutil.which("dnf"), "缺少 RPM 或 DNF 工具")
-    installed = set(read("rpm", "-qa", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n").splitlines())
-    names = {s.split()[0] for s in installed}
-    new = []
-    for path in packages:
-        sig = read("rpmkeys", "--checksig", path)
-        require(sig.endswith("digests signatures OK"), f"RPM 缺少可信签名 {path.name}")
-        spec = read("rpm", "-qp", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}", path)
-        if spec not in installed:
-            require(spec.split()[0] not in names, f"拒绝替换现有系统包，请匹配目标镜像 {spec}")
-            new.append(path)
+    new = rpm_pending(packages, verify_rpm_signature)
     print("RPM 签名已核对", len(packages), "待安装", len(new), flush=True)
     if new:
         cmd = ["dnf", "--noplugins", "--disablerepo=*", "--setopt=install_weak_deps=False",
@@ -480,9 +598,26 @@ def drop_admin_copy(expected, check_only=False):
             print("已清除 Sealos 自动写入的同摘要管理员配置副本")
 
 
+def fresh_identity(ip):
+    who = identity(ip)
+    clean_host()
+    require(not shutil.which("sealos"), "已有 Sealos，请确认是否为专用空机，禁止覆盖")
+    for path in (KEY, KEY.with_suffix(".pub"), Path("/var/lib/sealos-k8s-reset/pending.json")):
+        require(not os.path.lexists(path), f"已有部署密钥或未完成操作 {path}，请核对主机")
+    for path in (KEY.parent, KEY.parent / "authorized_keys", KEY.parent / "known_hosts"):
+        if os.path.lexists(path):
+            require(path.resolve() == path and path.stat().st_uid == 0 and not path.stat().st_mode & 0o022
+                    and (path.is_dir() if path == KEY.parent else path.is_file()),
+                    f"请修复 SSH 文件路径、属主或权限 {path}")
+    require(shutil.disk_usage("/var/lib").free >= 10 * 1024**3,
+            "新机 /var/lib 空间不足，请扩容至至少 10 GiB")
+    return who
+
+
 def remote_main():
     parser = argparse.ArgumentParser(description="内部节点操作，由首个 Master 调用")
-    parser.add_argument("action", choices=["check", "prepare", "images", "tls", "dns-start", "dns-stop"])
+    parser.add_argument("action", choices=["check", "prepare", "images", "tls", "dns-start", "dns-stop",
+                                           "fresh-id", "fresh-check", "fresh-repair"])
     parser.add_argument("ip", type=ipv4)
     parser.add_argument("master", type=ipv4)
     parser.add_argument("machine", nargs="?")
@@ -490,9 +625,18 @@ def remote_main():
     args = parser.parse_args()
     linux()
     who = identity(args.ip)
+    if args.action == "fresh-id":
+        require((KEY.parent / "authorized_keys").is_file(), "缺少 Worker 初始授权文件，请核对 root 公钥登录")
+        print(json.dumps(fresh_identity(args.ip)))
+        return
     if args.action != "check":
         require(args.machine == who["machine"], "远端机器标识变化")
-    if args.action in ("check", "prepare"):
+    if args.action in ("fresh-check", "fresh-repair"):
+        fresh_identity(args.ip)
+        files_to_send()
+        preflight(args.ip, args.master, fresh=True, repair=args.action == "fresh-repair")
+        print("Worker 空机离线依赖检查通过")
+    elif args.action in ("check", "prepare"):
         files_to_send()
         preflight(args.ip, args.master)
         if args.action == "prepare":

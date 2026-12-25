@@ -160,7 +160,7 @@ def match(who, node):
 
 
 def cluster_hosts(text):
-    # Sealos 5.1.1 serializes spec.hosts as a sequence of ips and roles.
+    # The supported Clusterfile format stores a sequence of IPs and roles.
     require("\n  phase: ClusterSuccess" in text and "\n  hosts:\n" in text
             and K8S_IMAGE in text, "Clusterfile 状态或集群镜像不匹配")
     hosts = {}
@@ -424,7 +424,7 @@ def verify(ip, tests=()):
     print("验收通过", len(nodes), "个节点", flush=True)
 
 
-def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=None):
+def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=None, transport=None):
     """Probe deployment prerequisites without requiring a running node to be empty."""
     label = ("Worker" if role == "worker" else "Master") + " " + ipv4(ip)
 
@@ -436,7 +436,7 @@ def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=No
     emit(f"\n=== {label} 主机部署条件检查（只读） ===")
     try:
         if remote_host:
-            cmd = ssh(ip, ["python3", "-I", "-B", "-", ip])
+            cmd = (transport or ssh)(ip, ["python3", "-I", "-B", "-", ip])
             facts = json.loads(read(*cmd, input=host.resource("host_probe.py"), timeout=60))
         else:
             facts = host_probe.collect(ip)
@@ -446,6 +446,8 @@ def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=No
         raise RuntimeError(f"{label} 无法完整检查，请核对 SSH、Python 和系统工具") from exc
     for status, item, value in rows:
         emit(f"[{status}] {item}  {value}")
+        if status in ("FAIL", "WARN"):
+            emit(f"  处理建议  {host_probe.remedy(item, role)}")
     failed = [item for status, item, _ in rows if status == "FAIL"]
     require(not failed, f"{label} 不满足部署条件，停止操作。未通过项 " + "、".join(failed))
     warnings = [item for status, item, _ in rows if status == "WARN"]
@@ -579,14 +581,18 @@ def stage(master, node, names):
     require(re.fullmatch(r"/var/tmp/sealos-join\.[a-zA-Z0-9]{10}", folder),
             "远端临时目录异常")
     node["stage"] = folder
+    transfer(ssh, ip, folder, KIT, sources, root, packages)
+    remote(node, master, "check")
+
+
+def transfer(transport, ip, folder, kit, sources, root, packages):
     # Only transfer explicit artifact paths. Never include SSH keys or kubeconfigs.
-    with sp.Popen(["tar", "-cf", "-", "-C", KIT, *sources, "-C", root, *packages], stdout=sp.PIPE) as src:
+    with sp.Popen(["tar", "-cf", "-", "-C", kit, *sources, "-C", root, *packages], stdout=sp.PIPE) as src:
         try:
-            run(*ssh(ip, ["tar", "-C", folder, "-xf", "-"]), stdin=src.stdout, timeout=900)
+            run(*transport(ip, ["tar", "-C", folder, "-xf", "-"]), stdin=src.stdout, timeout=900)
         finally:
             src.stdout.close()
         require(src.wait() == 0, "发送离线包失败")
-    remote(node, master, "check")
 
 
 def cleanup(targets):
@@ -660,8 +666,7 @@ def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
     require(all(n["ready"] for n in nodes.values()), "已有节点未就绪")
     require(KEY.is_file() and not KEY.is_symlink() and KEY.stat().st_mode & 0o077 == 0,
             "首个控制面的专用 SSH 密钥缺失或权限错误")
-    require(re.search(r"^\s+gitVersion: 5\.1\.1$", read("sealos", "version").split(
-        "SealosVersion:")[-1], re.M), "扩容需要 Sealos 5.1.1")
+    host.check_sealos_cli(read("sealos", "version"))
     run("sealos", "inspect", K8S_IMAGE, stdout=sp.DEVNULL)
     require("serverTLSBootstrap: true" in
             get("-n", "kube-system", "cm", "kubelet-config")["data"]["kubelet"].splitlines(),
