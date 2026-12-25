@@ -177,10 +177,18 @@ class Workflow:
         self.fixture_origin = "完整包内置"
 
     def command(self, name, argv, cwd=None):
+        print(now(), "开始执行", name, flush=True)
         with (self.root / (name + ".log")).open("xb") as log:
             sp.run(argv, cwd=cwd or (self.kit if self.kit.is_dir() else self.root), stdin=sp.DEVNULL, stdout=log,
                    stderr=sp.STDOUT, check=True, umask=0o022)
-        return (self.root / (name + ".log")).read_text(errors="replace")
+        text = (self.root / (name + ".log")).read_text(errors="replace")
+        for line in text.splitlines():
+            if line.startswith(("NFS CSI ", "NFS backend ", "NFS fixture stopped",
+                                "K9s 只读终端已核对", "RPM 签名已核对", "已清理 lvscare ",
+                                "已核对 Sealos CLI ", "reset 完成，主机已通过空环境检查")):
+                print(line, flush=True)
+        print(now(), "执行完成", name, flush=True)
+        return text
 
     def cli(self, action, *args):
         script = self.kit / "k8s.py"
@@ -198,9 +206,9 @@ class Workflow:
                 "原 Master UID": self.before[self.master]["uid"],
                 "原 CA 文件 SHA256": self.old_ca, "初检": "两节点身份一致，无业务工作负载或卷"}
 
-    def hosts(self, recheck=False):
+    def hosts(self, recheck=False, filename="hosts.log"):
         """Do not mistake active Kubernetes listeners for fresh-host conflicts."""
-        with (self.root / "hosts.log").open("a" if recheck else "x") as log:
+        with (self.root / filename).open("a" if recheck else "x") as log:
             master = c.check_host(self.master, "reinstall", live=True, log=log)
             size = 0
             if recheck:
@@ -506,7 +514,7 @@ class Workflow:
 
 
 def arguments(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--master-ip", required=True, type=host.ipv4)
     parser.add_argument("--worker-ip", required=True, type=host.ipv4)
     parser.add_argument("--expect-cluster-uid", required=True, help="即将销毁的 kube-system UID")
@@ -514,11 +522,16 @@ def arguments(argv=None):
     origin = parser.add_mutually_exclusive_group(required=True)
     origin.add_argument("--version", help="联网获取指定 GitHub Release，格式 vX.Y.Z")
     origin.add_argument("--archive", type=Path, help="本地完整离线包，旁边须有同名 .sha256，禁止联网回退")
-    parser.add_argument("--sha256", required=True, help="从可信来源获取的完整包 SHA256")
+    origin.add_argument("--split-release", help="分包 GitHub Release 版本，自动备料，清理后执行 fresh")
+    origin.add_argument("--offline-dir", type=Path, help="本地四个分包与同名校验文件，禁止联网")
+    parser.add_argument("--source-on-worker", action="store_true", help="分包指定由 Worker 联网，默认自动判断")
+    parser.add_argument("--release-checksums", type=Path, help="未内置分包版本的可信 SHA256SUMS")
+    parser.add_argument("--host-fingerprint", help="分包重建必填，独立核实的 Worker Ed25519 SHA256 指纹")
+    parser.add_argument("--sha256", help="旧版完整包必填，从可信来源获取的完整包 SHA256")
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--run-dir", type=Path, help="新建的任务目录，默认位于 /opt/sealos-release")
     parser.add_argument("--isolate", action="store_true", help="限制两端公网出口。本地包覆盖全部 15 阶段，联网包在下载后限制")
-    mode = parser.add_mutually_exclusive_group(required=True)
+    mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-nfs", action="store_true", help="启用一次性本机隔离 NFS 服务")
     mode.add_argument("--nfs-server", type=host.ipv4, help="现有专用测试 NFSv4.1 地址")
     parser.add_argument("--nfs-share")
@@ -527,6 +540,26 @@ def arguments(argv=None):
     for uid in (a.expect_cluster_uid, a.expect_node_uid):
         require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid), "UID 格式错误")
     require(a.master_ip != a.worker_ip and a.expect_cluster_uid != a.expect_node_uid, "目标不能重复")
+    if a.split_release is not None or a.offline_dir:
+        require(not (a.sha256 or a.nfs_server or a.nfs_share or a.nfs_deb),
+                "分包重建固定隔离并使用内置 NFS 验收工具，不接受完整包摘要或外部 NFS 参数")
+        require(a.host_fingerprint, "分包重建须指定 --host-fingerprint 核实 Worker 身份")
+        from fresh import arguments as fresh_arguments
+        args = ["--master-ip", a.master_ip, "--worker-ip", a.worker_ip, "--jobs", str(a.jobs),
+                "--host-fingerprint", a.host_fingerprint]
+        args += (["--offline-dir", str(a.offline_dir)] if a.offline_dir else ["--split-release", a.split_release])
+        if a.run_dir:
+            args += ["--run-dir", str(a.run_dir)]
+        if a.release_checksums:
+            args += ["--release-checksums", str(a.release_checksums)]
+        if a.source_on_worker:
+            args.append("--source-on-worker")
+        split = fresh_arguments(args)
+        split.expect_cluster_uid, split.expect_node_uid = a.expect_cluster_uid, a.expect_node_uid
+        return split
+    require(not (a.host_fingerprint or a.source_on_worker or a.release_checksums),
+            "旧完整包不支持分包参数，请改用 --split-release 或 --offline-dir")
+    require(a.sha256 and (a.test_nfs or a.nfs_server), "旧完整包必须提供 --sha256 和 NFS 验收方式")
     if a.archive:
         import official
         official.require_full_name(a.archive)
@@ -570,13 +603,22 @@ def launch(a, workflow=Workflow, stages=STAGES, title="离线重装验收"):
 
 
 def main():
-    launch(arguments())
+    a = arguments()
+    if getattr(a, "separate", False):
+        from fresh import Rebuild, STAGES as fresh_stages
+        launch(a, Rebuild, fresh_stages, "双节点分包重建及离线首装验收")
+    else:
+        launch(a)
 
 
-if __name__ == "__main__":
+def cli_main():
     try:
         main()
     except Exception as exc:
         print("未通过", str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__,
               file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    cli_main()

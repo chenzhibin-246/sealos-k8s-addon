@@ -82,6 +82,20 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 
 ## 开发和测试
 
+### 分包下载与重建回归
+
+`scripts/singlefile.py` 将已有的 `releases/v*/SHA256SUMS` 编入入口。发布新版本时先固定四个数据包的可信摘要，再生成入口，避免将入口自己的最终摘要作为本次构建输入。原始 Release 不随修复回写。未内置的分包版本可通过 `--release-checksums` 读取可信的本地清单。不要从提供数据的临时 Worker 动态获取信任根。
+
+`scripts/split_release.py` 复用单文件的 `download --asset`。通过 SSH 临时下发的也是当前入口。验证两端文件摘要、路径、类型及长度，结束时删除本次 Worker 暂存目录。`scripts/fresh.py` 的 `Rebuild` 仅从显式分包 `roundtrip` 入口调用，先准备介质和完成双机检查，再预演移除、隔离、移除和重置。正常 `fresh` 不调用任何删除入口。不要将备料时间混入 15 个首装阶段。
+
+回归测试见 `tests/test_split_rebuild.py`。实机使用[分包重建命令](README.md#分包重建双节点集群)，选择只有 Worker 能访问 GitHub 的专用测试环境，不强制指定下载节点。核对以下结果。
+
+- 旧 UID、指纹、受管主机或清单不匹配时必须在移除前退出。安装前的 Sealos 版本子进程使用私有 HOME，不创建真实的 `~/.sealos/logs`。不要在预检中删除用户的同名目录。
+- 核对 `download.log`、`before-hosts.log`、`before-worker.log` 和报告，确认内网回传、四个 SHA256、清理前依赖检查和隔离状态。模拟新部署密钥认证失败，确认保留临时授权。正常流程中先切换 SSH 再回收授权，重加预演时不能依赖临时密钥。
+- 检查报告总结果与所有阶段退出码，确认新旧集群和节点 UID 不同，CA 已轮换，其他 SSH 授权未被改变。核对 K9s 两个视图、NFS 跨节点读写及回收，检查两端公网限制和临时目录均已撤销。
+
+### 首装与兼容性
+
 `scripts/fresh.py` 编排新机两节点首装，`scripts/rocky.py` 负责受限的发行版密钥修复。两者由 `scripts/singlefile.py` 内嵌。`fresh` 复用 `roundtrip.py` 的报告、互斥锁、临时网络规则和验收方法，使用独立的阶段表，不复用删除重装流程。正式首装的系统信任变更仅发生在签名、RPM 清单副本和依赖预演全部通过后。限制在匹配的 Rocky 9.0 x86_64 配置，要求 GnuPG 和 SQLite RPM 数据库。`--check-only`、普通 `check` 及扩容预演均不会导入公钥。
 
 发布验证先核对手动指定四个归档与自动扫描目录产生相同的工作清单。将镜像与组件互换、混放或删除 DEB/RPM、篡改清单都应在安装前失败。实际主机先测 `fresh --check-only`，再正式执行 `fresh`。检查 `state.json` 总结果、15 项退出码、两端隔离复测、K9s 节点与 Pod 视图、跨机 RWX 读写回收、Ingress 连续探测及临时目录清理。故障测试应覆盖错误指纹、错误摘要、损坏签名、第二台机器开启隔离失败及加入失败，不得自动重复变更。

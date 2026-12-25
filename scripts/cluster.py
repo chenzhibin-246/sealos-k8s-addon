@@ -765,6 +765,7 @@ def cli():
         sub = actions.add_parser(name)
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
         if name == "check":
+            sub.add_argument("--before-reset", action="store_true", help="双机检查时附加重置清单和依赖预演")
             sub.add_argument("--worker-ip", type=ipv4, help="同时检查当前集群的 Worker，不移除节点")
         if name in ("reset", "reinstall"):
             sub.add_argument("--plan", "--dry-run", action="store_true", help="预演并显示目标集群 UID")
@@ -810,7 +811,13 @@ def cli():
             storage_check.test(ip, guard(ip)[1], args.nfs_server, args.nfs_share, CONTROLLER, CONFIG)
         return
     if args.action == "check":
+        require(not args.before_reset or args.worker_ip, "--before-reset 需要已有集群和 --worker-ip")
         check_environment(ip, args.worker_ip)
+        if args.before_reset:
+            require(kubernetes_image() == K8S_IMAGE, "清理前请使用与原集群匹配的受支持镜像")
+            plan = reset.check_inventory(ip)
+            require(not {str(KEY), reset.SEALOS_PATH}.intersection(plan["present"]),
+                    "部署前已有专用密钥或 Sealos，重置后不满足空机首装条件")
         return
     with open("/run/sealos-k8s-addon.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

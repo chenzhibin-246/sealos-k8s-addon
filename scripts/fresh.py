@@ -16,7 +16,9 @@ import linux_packages
 import offline as host
 import official
 import profiles
+import rejoin
 import roundtrip as rt
+import split_release
 from offline import digest, read, require, run
 
 STAGES = ["preflight", "hosts", "archive", "integrity", "dependencies", "install", "trust",
@@ -29,7 +31,7 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--master-ip", required=True, type=host.ipv4, help="本机私网地址")
     p.add_argument("--worker-ip", required=True, type=host.ipv4, help="新 Worker 私网地址")
-    p.add_argument("--bootstrap-key", required=True, type=Path, help="本机 root 私有的 Worker 初始登录密钥绝对路径")
+    p.add_argument("--bootstrap-key", type=Path, help="新机必填。reset 后省略以使用 --prepare-rejoin 合法凭据")
     p.add_argument("--host-fingerprint", required=True, help="独立核实的 Worker Ed25519 SHA256 指纹")
     source = p.add_mutually_exclusive_group()
     source.add_argument("--archive", type=Path, help="兼容旧版完整包，须有同名 .sha256")
@@ -46,6 +48,8 @@ def arguments(argv=None):
     separate.add_argument("--sealos-sha256", help="官方 CLI 压缩包的可信 SHA256，可用同名 .sha256 代替")
     separate.add_argument("--k8s-sha256", help="Kubernetes 镜像 tar 的可信 SHA256，可用同名 .sha256 代替")
     source.add_argument("--version", help="隔离前从 GitHub Release 下载，格式 vX.Y.Z")
+    source.add_argument("--split-release", help="从 GitHub Release 下载四个分包，Master 无公网时切换 Worker")
+    p.add_argument("--release-checksums", type=Path, help="可选，可信分包 SHA256SUMS，未内置的发布版必填")
     p.add_argument("--source-on-worker", action="store_true", help="从 Worker 内网传回本地包或在 Worker 联网备料")
     p.add_argument("--sha256", help="从可信渠道获得的完整包 SHA256")
     p.add_argument("--jobs", type=int, default=8, help="GitHub 分段下载并发数")
@@ -54,10 +58,17 @@ def arguments(argv=None):
     p.add_argument("--run-dir", type=Path, help="全新任务目录，默认位于 /opt/sealos-release")
     a = p.parse_args(argv)
     require(a.master_ip != a.worker_ip, "Master 和 Worker 地址不能相同")
-    require(a.bootstrap_key.is_absolute() and re.fullmatch(r"SHA256:[a-zA-Z0-9/+]{43}", a.host_fingerprint),
+    require((not a.bootstrap_key or a.bootstrap_key.is_absolute())
+            and re.fullmatch(r"SHA256:[a-zA-Z0-9/+]{43}", a.host_fingerprint),
             "需要初始密钥绝对路径及独立核实的 Worker Ed25519 SHA256 指纹")
     require(1 <= a.jobs <= 64, "下载并发数必须为 1 到 64")
     paths = (a.sealos_tar, a.k8s_tar, a.addons_tar)
+    require(not a.release_checksums or a.split_release, "--release-checksums 仅适用于 --split-release")
+    if a.split_release is not None:
+        require(not any((*paths, a.packages_tar, a.packages_dir, a.packages_sha256,
+                         a.k8s_sha256, a.sealos_sha256, a.addons_sha256, a.sha256)),
+                "分包下载不能混用本地归档和单包摘要")
+        split_release.pins(a.split_release, a.release_checksums)
     a.archives = None
     if any(paths):
         require(all(paths), "请同时指定 " + official.OPTIONS + "，或仅使用 --offline-dir")
@@ -65,7 +76,7 @@ def arguments(argv=None):
                 "指定三个归档时请移除 --offline-dir、--archive 和 --version")
         a.archives = tuple(Path(os.path.abspath(path)) for path in paths)
         require(len(set(a.archives)) == 3, "三个参数不能指向同一个文件，请分别指定 " + official.OPTIONS)
-    a.separate = bool(a.archives or a.offline_dir)
+    a.separate = bool(a.archives or a.offline_dir or a.split_release)
     if a.packages_dir:
         require(a.separate, "--packages-dir 请与三个独立归档或 --offline-dir 配合使用")
         require(not a.packages_sha256 and not a.packages_dir.name.endswith(".tar.gz"),
@@ -80,11 +91,11 @@ def arguments(argv=None):
         require(sha is None or (a.separate and re.fullmatch(official.HEX, sha)),
                 "分包摘要须为 64 位小写 SHA256，仅适用于三个独立归档或 --offline-dir")
     if a.separate:
-        require(a.sha256 is None and not a.source_on_worker,
+        require(a.sha256 is None and (a.split_release or not a.source_on_worker),
                 "分包模式只读取 Master 本地文件，请移除 --sha256 和 --source-on-worker")
         if a.offline_dir:
             a.offline_dir = Path(os.path.abspath(a.offline_dir))
-        a.version, a.sha256 = ("指定三个离线包" if a.archives else "官方离线目录"), ""
+        a.version, a.sha256 = a.split_release or ("指定三个离线包" if a.archives else "官方离线目录"), ""
     elif a.archive or a.version is not None:
         if a.archive:
             official.require_full_name(a.archive)
@@ -116,6 +127,7 @@ class Fresh(rt.Workflow):
         self.pin = self.root / "worker.known_hosts"
         self.stage_dir = None
         self.downloaded = False
+        self.bridge = None
         self.report.data["mode"] = "fresh-check" if a.check_only else "fresh-install"
 
     def initial(self, ip, argv):
@@ -138,6 +150,9 @@ class Fresh(rt.Workflow):
         self.primary = read(*OS)
         require(self.primary == "ubuntu\n22.04\nx86_64", "首装控制面须为 Ubuntu 22.04 x86_64，请核对角色")
         require(not c.reset.JOURNAL.exists(), "有未清理的 reset 任务，拒绝首装")
+        self.bridge = rejoin.for_fresh(self.master, self.worker, self.a.bootstrap_key)
+        if self.bridge:
+            self.a.bootstrap_key = rejoin.location(self.worker) / "identity"
         scanned = access.verified_host(self.worker, self.a.bootstrap_key, self.a.host_fingerprint)
         trust = host.KEY.parent / "known_hosts"
         local = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()
@@ -160,6 +175,8 @@ class Fresh(rt.Workflow):
                 stdin=source, timeout=40)
         require(self.remote("sha256sum", self.entry).split()[0] == digest(host.ENTRY), "Worker 入口摘要错误")
         self.second = self.worker_identity()
+        if self.bridge:
+            require(self.second["machine"] == self.bridge["machine"], "重加凭据与 Worker 身份不符")
         require(self.first["name"] != self.second["name"] and self.first["machine"] != self.second["machine"],
                 "两机 hostname 或 machine-id 重复，请为克隆主机设置独立身份")
 
@@ -181,14 +198,7 @@ class Fresh(rt.Workflow):
 
     def copy_from_worker(self, src):
         # Only stream bounded regular files through the pinned, non-interactive connection.
-        sender = """import sys,os,shutil
-from pathlib import Path
-p=Path(sys.argv[1])
-if not p.is_absolute() or p.resolve()!=p or not p.is_file() or not 0<p.stat().st_size<=int(sys.argv[2]):
-    sys.exit('Worker 源文件路径或大小异常')
-with p.open('rb') as f:
-    shutil.copyfileobj(f,sys.stdout.buffer,1024*1024)
-"""
+        sender = split_release.SENDER
         for ext, limit in ((".sha256", 1024), ("", 2**31)):
             target = self.root / (rt.ARCHIVE + ext)
             cmd = self.initial(self.worker, ["python3", "-I", "-B", "-c", sender, str(src) + ext, limit])
@@ -225,6 +235,11 @@ with p.open('rb') as f:
                 require(shutil.disk_usage(self.root).free >= 5 * 1024**3, "离线包工作区至少需要 5 GiB 空闲")
             if self.a.sha256 and not self.a.archive:
                 self.fetch()
+            if self.a.split_release and not self.a.offline_dir:
+                self.report.data["details"].update(split_release.download(self.a, self.root, self.initial))
+            if self.guards:
+                self.probe()
+                return
             for ip in (self.master, self.worker):
                 self.guard(ip, "check" if self.local_media else "check-local")
             if self.a.isolate:
@@ -250,11 +265,15 @@ with p.open('rb') as f:
                 except RuntimeError as exc:
                     errors.append(str(exc))
         require(not errors, "、".join(errors) + "。请按 hosts.log 处理建议修复")
+        self.nfs_prerequisites(self.remote)
+        return result
+
+    def nfs_prerequisites(self, remote):
         require(all(shutil.which(t) for t in ("dpkg-deb", "unshare", "ss", "mountpoint")),
                 "请在控制面补齐 NFS 测试所需的 dpkg-deb、unshare、ss 和 mountpoint")
         try:
             run("bash", "-ec", checks.PORT_CHECK)
-            self.remote("bash", "-ec", checks.PORT_CHECK + """
+            remote("bash", "-ec", checks.PORT_CHECK + """
 config=$(/usr/sbin/sshd -T)
 grep -Ex 'gatewayports (no|clientspecified)' <<< "$config"
 grep -Ex 'allowtcpforwarding (yes|all|remote)' <<< "$config"
@@ -264,7 +283,6 @@ grep -Ex 'disableforwarding no' <<< "$config"
             run("modprobe", "-n", "nfsd")
         except (OSError, sp.SubprocessError) as exc:
             raise RuntimeError("NFS 验收条件不满足，请检查两端 2049 端口、NFS 挂载、Worker SSH 回环反向转发及 Master nfsd 和命名空间") from exc
-        return result
 
     def archive(self):
         if self.a.separate:
@@ -434,6 +452,14 @@ grep -Ex 'disableforwarding no' <<< "$config"
         require(self.worker_identity() == self.second, "Worker 身份变化，未追加 SSH 公钥")
         access.bootstrap(self.master, self.worker, self.a.bootstrap_key, self.a.host_fingerprint,
                          c.ssh, c.append_line)
+        if self.bridge:
+            # Switch the pinned transport before retiring the short-lived key.
+            # This also keeps cleanup and guard removal reachable on failure.
+            rejoin.verify(self.bridge, c.ssh, host.KEY)
+            self.a.bootstrap_key = host.KEY
+            require(rejoin.load(self.master, self.worker) == self.bridge, "临时授权记录已变化")
+            rejoin.consume(self.master, self.worker, c.ssh)
+            return {"SSH": "已切换至新部署密钥，回收旧部署授权及临时凭据，保留主机指纹校验"}
         return {"SSH": "已核实 Worker 指纹，仅授权来自首台 Master 的部署公钥"}
 
     def plan(self):
@@ -501,6 +527,119 @@ grep -Ex 'disableforwarding no' <<< "$config"
         actions = [self.preflight, self.hosts, self.archive, self.integrity, self.dependencies, self.install,
                    self.trust, self.plan, self.add, self.check, self.verify, self.components, self.nfs, self.health]
         self.execute(actions[:len(self.report.order) - 1])
+
+
+class Rebuild(Fresh):
+    """Explicit, UID-confirmed test-cluster replacement, followed by normal Fresh."""
+
+    def __init__(self, a, report):
+        super().__init__(a, report)
+        report.data["mode"] = "split-roundtrip"
+
+    def guard_ssh(self, ip, cmd, action):
+        if not self.pin.exists():
+            # Before reset use the original deployment key. On an early
+            # failure Workflow also knows how to undo isolation via the bridge.
+            return rt.Workflow.guard_ssh(self, ip, cmd, action)
+        return super().guard_ssh(ip, cmd, action)
+
+    def record(self, values):
+        self.report.data["details"].update(values)
+        self.report.save()
+
+    def verify_live(self):
+        require(host.ENTRY and host.ENTRY.is_file(), "请用已验证的单文件 k8s.py 运行")
+        scanned = access.verified_host(self.worker, host.KEY, self.a.host_fingerprint)
+        require(access.already_known(host.KEY.parent / "known_hosts", self.worker, scanned),
+                "Worker 指纹必须与原部署信任记录一致")
+        self.record(rt.Workflow.preflight(self))
+        self.original = self.before
+        self.record(rt.Workflow.hosts(self, filename="before-hosts.log"))
+        self.primary, self.secondary = read(*OS), checks.remote(self.worker, *OS)
+        require(self.primary == "ubuntu\n22.04\nx86_64" and
+                self.secondary in (self.primary, "rocky\n9.0\nx86_64"), "不支持的原集群主机组合")
+        self.nfs_prerequisites(lambda *cmd: checks.remote(self.worker, *cmd))
+        require(shutil.disk_usage(self.root).free >= 10 * 1024**3, "分包重建任务目录至少需要 10 GiB")
+        print("清理前双机预检通过，原 UID", self.a.expect_cluster_uid, self.a.expect_node_uid, flush=True)
+
+    def prepare_media(self):
+        if self.a.split_release:
+            self.record(split_release.download(self.a, self.root, c.ssh))
+        else:
+            # Pin the original bytes outside all reset trees. Never revisit a
+            # customer-controlled directory after the first destructive action.
+            files = official.scan(self.a.offline_dir)
+            require(files[2].name == official.COMPONENTS, "分包重建需要独立组件和 Linux 依赖包")
+            dest = self.root / "media"
+            dest.mkdir(mode=0o700)
+            for src in (*files, self.a.offline_dir / linux_packages.ARCHIVE):
+                sha = official.checksum(src)
+                rt.copy_local(src, dest / src.name, 2**31)
+                require(digest(dest / src.name) == sha, "本地分包传输不完整 " + src.name)
+                (dest / (src.name + ".sha256")).write_text(sha + "  " + src.name + "\n")
+            self.a.offline_dir = dest
+            self.record({"分包来源": "本地私有副本，禁止联网回退"})
+        self.kit = self.root / "reset-kit"
+        self.record(self.archive())
+        self.record(self.integrity())
+        base = self.kit / official.BASE
+        require(c.kubernetes_image(base) == c.K8S_IMAGE, "清理工具不支持该镜像，未移除节点")
+        host.sealos_binary_sha(check_version=True, base=base)
+        official.check_charts(base, self.selection["ref"].rsplit(":", 1)[1])
+        self.command("inventory", self.cli("check", "--worker-ip", self.worker, "--before-reset"))
+        rt.Workflow.hosts(self, recheck=True, filename="before-hosts.log")
+        with split_release.staging(self.worker, c.ssh) as entry:
+            c.transfer(c.ssh, self.worker, entry.parent, self.kit, [], self.worker_root, self.worker_deps)
+            args = ["python3", "-I", "-B", "-u", entry, "_join", "live-deps", self.worker,
+                    self.master, self.original[self.worker]["machine"]]
+            output = self.command("before-worker", c.ssh(self.worker, args))
+            require("Worker 在线节点离线依赖预演通过" in output, "Worker 离线依赖未通过")
+        require(digest(self.kit / "k8s.py") == digest(host.ENTRY), "离线入口变化")
+        print("清理前已验证四个分包、两端依赖、CLI、OCI、Chart 与重置范围", flush=True)
+
+    def replace(self):
+        remove = self.cli("remove-worker", "--ip", self.worker, "--prepare-rejoin")
+        plan = self.command("remove-plan", [*remove, "--plan"])
+        require(self.a.expect_node_uid in plan and "已核实重加目标" in plan, "移除预演未通过")
+        for ip in (self.master, self.worker):
+            self.guard(ip, "check")
+        self.enable_guards()
+        self.record({"隔离开始": rt.now() + " 清理前双机公网已阻断，内网与 SSH 管理应答保留"})
+        require(checks.preflight(self.a) == self.original and digest(Path(c.CA)) == self.old_ca
+                and checks.key_state(self.worker) == self.old_key, "移除前集群身份或 SSH 授权变化")
+        print("移除预演及身份复核通过，开始移除 Worker", self.worker, flush=True)
+        output = self.command("remove-worker", [*remove, "--expect-node-uid", self.a.expect_node_uid])
+        checks.removed(self.a, self.original[self.master]["uid"])
+        self.record({"移除 Worker": "旧 Worker 已清理，限时重加授权可用",
+                     "历史日志": next((s for s in output.splitlines() if s.startswith("已清理 lvscare ")), "见移除日志")})
+        reset = self.cli("reset")
+        preview = self.command("reset-plan", [*reset, "--plan"])
+        require(self.a.expect_cluster_uid in preview and "仅预演" in preview, "控制面重置预演未通过")
+        checks.removed(self.a, self.original[self.master]["uid"])
+        print("重置预演通过，开始重置 Master", self.master, flush=True)
+        output = self.command("reset", [*reset, "--expect-cluster-uid", self.a.expect_cluster_uid])
+        require("reset 完成，主机已通过空环境检查" in output, "未确认 Master 重置完成")
+        self.record({"重置 Master": "原 UID、无卷和空机检查通过"})
+        print("Worker 移除与 Master 重置完成，进入 fresh --offline-dir", self.a.offline_dir, flush=True)
+
+    def begin(self):
+        self.verify_live()
+        self.prepare_media()
+        self.replace()
+        self.kit = self.root / "sealos-kit"
+        super().begin()
+        require(self.bridge and self.bridge["cluster"] == self.a.expect_cluster_uid
+                and self.bridge["uid"] == self.a.expect_node_uid
+                and c.match(self.first, self.original[self.master])
+                and c.match(self.second, self.original[self.worker]), "重置后主机或凭据身份变化")
+
+    def check(self):
+        result = super().check()
+        ca = digest(Path(c.CA))
+        require(self.uid != self.a.expect_cluster_uid and ca != self.old_ca, "集群 UID 或 CA 未轮换")
+        checks.rejoined(self.a, self.uid, self.old_key, self.original)
+        return dict(result, **{"新 CA 文件 SHA256": ca,
+                               "重建复核": "集群、CA 和节点 UID 均更新，原主机一致，其他 SSH 登录授权不变"})
 
 
 def main():

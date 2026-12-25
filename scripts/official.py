@@ -174,6 +174,14 @@ def image_archive(path):
         return ref
 
 
+def trusted_path(path):
+    for p in (path, *path.parents):
+        st = p.stat()
+        require(st.st_uid in (0, os.geteuid()) and (not st.st_mode & 0o022 or
+                (p.is_dir() and st.st_mode & 0o1000)),
+                "校验文件或上级目录可被他人改写，请移至 root 私有目录或独立指定两个 SHA256")
+
+
 def checksum(path, explicit=None, pinned_members=False):
     sidecar = Path(str(path) + ".sha256")
     if os.path.lexists(sidecar):
@@ -185,11 +193,7 @@ def checksum(path, explicit=None, pinned_members=False):
                 f"{sidecar.name} 摘要或文件名不符，请核对可信来源和校验文件")
         if not (explicit or pinned_members):
             # A sidecar is trusted only in a protected directory supplied by the administrator.
-            for p in (sidecar, *sidecar.parents):
-                st = p.stat()
-                require(st.st_uid in (0, os.geteuid()) and (not st.st_mode & 0o022 or
-                        (p.is_dir() and st.st_mode & 0o1000)),
-                        "校验文件或上级目录可被他人改写，请移至 root 私有目录或独立指定两个 SHA256")
+            trusted_path(sidecar)
         return parts[0]
     require(explicit and re.fullmatch(HEX, explicit),
             f"缺少 {sidecar.name}，请从可信渠道提供对应 .sha256 或显式指定该文件的可信摘要")

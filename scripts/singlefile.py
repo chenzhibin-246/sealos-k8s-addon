@@ -11,9 +11,10 @@ SOURCE = Path(__file__).resolve().parent
 # Standard-library-only modules in dependency order. No sources read from the
 # customer's working directory, no zip extraction and no generated .py files.
 LIBS = ("offline", "linux_packages", "official", "rocky", "host_probe", "k9s_tool", "profiles", "access", "rejoin",
-        "reset_network", "reset", "storage_check", "cluster", "acceptance", "removal", "roundtrip")
+        "reset_network", "reset", "storage_check", "cluster", "acceptance", "removal",
+        "split_release", "roundtrip", "fresh")
 BUNDLED = tuple(name + ".py" for name in LIBS) + (
-    "worker.py", "fetch-kit.py", "fresh.py", "nfs-fixture.sh", "egress-check.sh",
+    "worker.py", "fetch-kit.py", "nfs-fixture.sh", "egress-check.sh",
     "addons.lock", "check-single-node-host.sh", "install-host-packages-offline.sh")
 
 TEMPLATE = '''#!/usr/bin/env python3
@@ -36,6 +37,8 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
   增加 Master       add-master     python3 k8s.py add-master --master-ip 192.168.7.10 --ips 192.168.7.11 192.168.7.12
   联网获取分包      download       用 --asset 指定文件名，同时提供版本和可信的 SHA256
+  分包自动备料      fresh          --split-release v1.8.0，可用 --source-on-worker 指定 Worker 联网
+  已有双节点重建    roundtrip      --split-release v1.8.0 或 --offline-dir，核对两个 UID 后清理并执行 15 阶段首装
 
 只想检查两台已入群的机器时，给 check 加 --worker-ip 192.168.7.20。
 首次安装、扩容和重装自动检查主机。分包首装后请保留任务中的 sealos-kit/ 工作目录，用于验收与扩容。
@@ -69,7 +72,9 @@ def start():
         sys.argv[0] = "k8s.py " + action
     sys.dont_write_bytecode = True
     for name in LIBRARIES:
-        if name == "roundtrip" and target != "fresh":
+        if name == "split_release" and target not in ("fresh", "roundtrip"):
+            break
+        if name == "fresh" and target != "roundtrip":
             break
         module = ModuleType(name)
         module.__file__ = str(entry.parent / "scripts" / (name + ".py"))
@@ -83,6 +88,8 @@ def start():
     # cluster is already loaded as a library by acceptance and removal.
     if target == "cluster":
         sys.modules["cluster"].main()
+    elif target == "roundtrip":
+        sys.modules["roundtrip"].cli_main()
     else:
         filename = str(entry.parent / "scripts" / (target + ".py"))
         scope = dict(__name__="__main__", __file__=filename, __entry__=entry, __embedded__=FILES)
@@ -156,6 +163,8 @@ def render(profile=None):
     _, pins = profile or base_profile()
     files = {name: (SOURCE / name).read_text(encoding="utf-8") for name in BUNDLED}
     files["base.pins"] = "\n".join(pins) + "\n"
+    for path in sorted((SOURCE.parent / "releases").glob("v*/SHA256SUMS")):
+        files["release/" + path.parent.name] = path.read_text(encoding="ascii")
     lines = [f"    {name!r}: {literal(data)}," for name, data in files.items()]
     source = TEMPLATE.replace("@LIBS@", repr(LIBS)).replace("@FILES@", "\n".join(lines))
     compile(source, "k8s.py", "exec")
