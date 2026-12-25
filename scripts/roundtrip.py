@@ -6,6 +6,8 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pwd
+import stat
 import re
 import secrets
 import shutil
@@ -197,6 +199,25 @@ class Workflow:
                 sp.run(c.ssh(ip, ["bash", "-s", "--", action, self.tag]), input=script,
                        text=True, stdout=out, stderr=sp.STDOUT, timeout=35, check=True)
 
+    def fetch_fixture(self):
+        # Keep the run directory private. Drop privileges before invoking APT.
+        apt = pwd.getpwnam("_apt")
+        with tempfile.TemporaryDirectory(prefix="sealos-nfs-deb-", dir="/var/tmp") as tmp:
+            os.chown(tmp, apt.pw_uid, apt.pw_gid)
+            with (self.root / "nfs-download.log").open("xb") as log:
+                sp.run(["apt-get", "-o", "Acquire::Retries=3", "-o", "Acquire::http::Timeout=20",
+                        "download", "nfs-kernel-server=1:2.6.1-1ubuntu1.2"], cwd=tmp,
+                       stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT, check=True,
+                       user=apt.pw_uid, group=apt.pw_gid, extra_groups=[], umask=0o077)
+            packages = list(Path(tmp).glob("nfs-kernel-server*amd64.deb"))
+            require(len(packages) == 1, "找不到指定的 NFS 验收软件包")
+            fd = os.open(packages[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as src, self.pkg.open("xb") as dst:
+                info = os.fstat(fd)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == apt.pw_uid
+                        and info.st_nlink == 1, "NFS 验收工具来源不可信")
+                dst.write(src.read(2 * 1024 * 1024))
+
     def prepare(self):
         identify = ["sh", "-ec", '. /etc/os-release; printf "%s\\n" "$ID" "$VERSION_ID" "$(uname -m)"']
         master = host.read(*identify)
@@ -218,13 +239,7 @@ class Workflow:
         if self.a.nfs_deb:
             shutil.copyfile(self.a.nfs_deb, self.pkg)
         else:
-            with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-                self.command("nfs-download", ["apt-get", "-o", "Acquire::Retries=3", "-o",
-                             "Acquire::http::Timeout=20", "download",
-                             "nfs-kernel-server=1:2.6.1-1ubuntu1.2"], tmp)
-                packages = list(Path(tmp).glob("nfs-kernel-server*amd64.deb"))
-                require(len(packages) == 1, "找不到指定的 NFS 验收软件包")
-                packages[0].rename(self.pkg)
+            self.fetch_fixture()
         require(digest(self.pkg) == NFS_SHA, "NFS 验收工具摘要错误")
         return {"存储环境": "隔离网络、回环 NFSv4.1、SSH 反向转发，测试工具已校验"}
 

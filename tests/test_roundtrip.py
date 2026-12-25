@@ -201,3 +201,25 @@ class Run(unittest.TestCase):
                 rt.arguments(ARGS + ["--test-nfs"] + option)
         with self.assertRaises(RuntimeError):
             rt.arguments(ARGS + ["--nfs-server", "192.168.7.1", "--nfs-share", "/../root"])
+
+    def test_fixture_uses_dedicated_user_and_cleans_up(self):
+        user = rt.pwd.getpwuid(os.getuid())
+        folder = tempfile.TemporaryDirectory(dir=self.root)
+
+        def download(cmd, **kw):
+            self.assertEqual(kw["user"], user.pw_uid)
+            self.assertEqual(kw["group"], user.pw_gid)
+            self.assertEqual(kw["extra_groups"], [])
+            self.assertEqual(kw["stdin"], sp.DEVNULL)
+            self.assertIn("download", cmd)
+            (Path(kw["cwd"]) / "nfs-kernel-server_amd64.deb").write_bytes(DATA)
+
+        with patch.object(rt.pwd, "getpwnam", return_value=user) as account, \
+                patch.object(rt.tempfile, "TemporaryDirectory", return_value=folder), \
+                patch.object(rt.os, "chown"), patch.object(rt.sp, "run", side_effect=download):
+            self.work.fetch_fixture()
+            account.assert_called_once_with("_apt")
+        self.assertEqual(self.work.pkg.read_bytes(), DATA)
+        self.assertFalse(Path(folder.name).exists())
+        self.work.cleanup()
+        self.assertFalse(self.work.pkg.exists())
