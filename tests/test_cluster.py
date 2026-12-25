@@ -281,6 +281,8 @@ class Workflow(unittest.TestCase):
                           "KEY": key, "CLUSTER": self.tmp / "Clusterfile"}.items():
             ctx.enter_context(patch.object(c, name, val))
         c.CLUSTER.touch()
+        self.probe = ctx.enter_context(patch.object(c, "check_host", side_effect=lambda *a, **kw:
+                                                   self.events.append("host-check")))
         for module, funcs in ((h, ["clean_host", "files_to_send", "preflight", "prepare", "import_cilium"]),
                               (c, ["self_ssh", "install_helm", "ensure_bootstrap",
                                    "serving", "verify", "cleanup"])):
@@ -304,14 +306,20 @@ class Workflow(unittest.TestCase):
 
     def test_install_order(self):
         c.install(IP)
-        self.assertEqual(self.events, ["clean_host", "files_to_send", "k9s-preflight", "preflight", "prepare",
+        self.assertEqual(self.events, ["host-check", "clean_host", "files_to_send", "k9s-preflight", "preflight", "prepare",
                          "self_ssh", "install-k8s", "install_helm", "k9s-install", "ensure_bootstrap",
                          "serving", "import_cilium", "install-addons", "verify"])
         self.assertFalse((self.tmp / "bootstrap.pending.json").exists())
 
     def test_check_no_writes(self):
         c.install(IP, check=True)
-        self.assertEqual(self.events, ["clean_host", "files_to_send", "k9s-preflight", "preflight"])
+        self.assertEqual(self.events, ["host-check", "clean_host", "files_to_send", "k9s-preflight", "preflight"])
+
+    def test_unsuitable_host_cannot_install(self):
+        self.probe.side_effect = RuntimeError("swap")
+        with self.assertRaisesRegex(RuntimeError, "swap"):
+            c.install(IP)
+        self.assertEqual(self.events, [])
 
     def test_resume_existing_control_plane(self):
         (self.tmp / "bootstrap.pending.json").write_text(json.dumps(NODE))

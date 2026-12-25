@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess as sp
 import sys
 
@@ -11,7 +12,7 @@ import offline as host
 import reset_network as network
 from offline import digest, read, require, run
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = host.KIT
 TOOLS = ROOT / "tools"
 TREES = tuple(map(Path, (
     "/etc/cni/net.d", "/opt/cni/bin", "/etc/kubernetes", "/etc/containerd",
@@ -19,6 +20,55 @@ TREES = tuple(map(Path, (
     "/var/lib/cni", "/var/lib/sealos/data/default", "/run/cilium",
 )))
 CONFIG = Path("/root/.kube/config")
+LOG_ROOT = Path("/var/log")
+
+
+def lvscare_logs(plan, remove=False):
+    """Only this Node's validated mirror Pod, never a glob of all system logs."""
+    name, mirror = plan["target"]["name"], plan["lvscare"]
+    require(re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", name)
+            and re.fullmatch("[0-9a-f]{32}", mirror), "lvscare 节点名或哈希错误")
+    container = "kube-sealos-lvscare"
+    pod = container + "-" + name
+    directory = LOG_ROOT / "pods" / f"kube-system_{pod}_{mirror}"
+    logs = directory / container
+    links = LOG_ROOT / "containers"
+    mounts = {Path(p) for p in read("findmnt", "-rn", "-o", "TARGET").splitlines()}
+    for parent in (LOG_ROOT, directory.parent, directory, logs, links):
+        if os.path.lexists(parent):
+            info = parent.lstat()
+            require(parent.resolve() == parent and stat.S_ISDIR(info.st_mode)
+                    and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+                    f"拒绝不可信的日志目录 {parent}")
+    require(not any(p == directory or directory in p.parents or links in p.parents
+                    for p in mounts), "lvscare 日志目录内存在挂载")
+    files, symlinks = [], []
+    if logs.exists():
+        for path in logs.iterdir():
+            if not re.fullmatch(r"\d+\.log(?:\.\d{8}-\d{6}(?:\.gz)?)?", path.name):
+                continue
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid(),
+                    f"拒绝异常 lvscare 日志 {path}")
+            files.append(path)
+    prefix = pod + "_kube-system_" + container + "-"
+    if links.exists():
+        for path in links.glob(prefix + "*.log"):
+            if not re.fullmatch(r"[0-9a-f]{64}\.log", path.name[len(prefix):]) or not path.is_symlink():
+                continue
+            dest = Path(os.readlink(path))
+            if dest.parent == logs and re.fullmatch(r"\d+\.log", dest.name):
+                require(path.lstat().st_uid == os.geteuid(), "lvscare 日志链接所有者异常")
+                symlinks.append(path)
+    if remove:
+        for path in symlinks + files:
+            path.unlink()
+        for path in (logs, directory):
+            if path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+    action = "已清理" if remove else "已核对"
+    print(f"{action} lvscare 历史日志 {len(files)} 个，专用链接 {len(symlinks)} 个", flush=True)
+    return len(files), len(symlinks)
 
 
 def check_paths(before):
@@ -82,6 +132,8 @@ def inspect(plan, stage):
     else:
         network.tools_env(TOOLS)
     namespaces = scope(plan)
+    if "lvscare" in plan:
+        lvscare_logs(plan)
     (ROOT / "namespaces.json").write_text(json.dumps(namespaces))
     print("Worker 身份、挂载、运行时、网络清理范围已确认", flush=True)
 
@@ -97,6 +149,10 @@ def finish(plan):
     check_paths(True)
     network.cleanup(TOOLS, json.loads((ROOT / "namespaces.json").read_text()), worker=True)
     check_paths(False)
+    # Older pending jobs have no captured mirror hash. Never infer one after removal.
+    if "lvscare" in plan:
+        lvscare_logs(plan, remove=True)
+        require(lvscare_logs(plan) == (0, 0), "lvscare 旧日志未清理完")
     for path in TREES:
         if path.is_dir():
             shutil.rmtree(path)

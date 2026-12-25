@@ -16,7 +16,24 @@ import sys
 import tempfile
 import time
 
-KIT = Path(__file__).resolve().parents[1]
+# Populated only by the single-file build, never by operator environment variables.
+ENTRY = globals().get("__entry__")
+EMBEDDED = globals().get("__embedded__")
+KIT = ENTRY.parent if ENTRY else Path(__file__).resolve().parents[1]
+
+
+def resource(name):
+    if EMBEDDED is not None:
+        return EMBEDDED[name]
+    return (KIT / "scripts" / name).read_text()
+
+
+def staged_program(folder, removal=False):
+    if ENTRY:
+        return [str(Path(folder) / ENTRY.name), "_remove" if removal else "_join"]
+    return [str(Path(folder) / "scripts" / ("worker.py" if removal else "offline.py"))]
+
+
 BASE = KIT / "sealos-k8s-offline"
 BUNDLE = BASE / "offline-bundle"
 DEPS = KIT / "host-packages"
@@ -25,6 +42,9 @@ MANIFEST = "8aff53f822c3bc35f972849300b99d2b436d4b3f72ee75c60b8c36ac47f04764"
 STATE = Path("/var/lib/sealos-k8s-setup")
 KEY = Path("/root/.ssh/id_sealos-install")
 SYSCTL = Path("/etc/sysctl.d/99-sealos-k8s-preflight.conf")
+# Extracted solely for the disposable Jammy NFS fixture, never installed by APT.
+NFS_DEB = "nfs-kernel-server_2.6.1-1ubuntu1.2_amd64.deb"
+NFS_SHA = "45d38cb8e10bfa42aba149067a6ed31b1741e679a5903f3b3c164b1a93dfc35c"
 FORWARD = "net.ipv4.ip_forward = 1\n"
 CILIUM_REPOS = {"cilium": "quay.io/cilium/cilium",
                 "cilium-operator": "quay.io/cilium/operator-generic",
@@ -125,7 +145,11 @@ def verify_files(folder, host=False):
 
 
 def files_to_send():
-    names = ["scripts/offline.py"]
+    require(not ENTRY or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\.py", ENTRY.name),
+            "请将单文件入口保存为 k8s.py 再执行")
+    require((BASE / "SHA256SUMS").is_file() and (DEPS / "SHA256SUMS").is_file(),
+            "缺少离线制品，请将完整包校验并解压后，在包内运行 k8s.py")
+    names = [ENTRY.name if ENTRY else "scripts/offline.py"]
     for folder in (BASE, DEPS):
         for name in verify_files(folder, host=folder == DEPS) + ["SHA256SUMS"]:
             names.append(str((folder / name).relative_to(KIT)))

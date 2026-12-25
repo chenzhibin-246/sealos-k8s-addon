@@ -10,7 +10,8 @@ import urllib.request
 
 import k9s_tool
 import profiles
-from offline import digest, require, verify_files
+import singlefile
+from offline import NFS_DEB, NFS_SHA, digest, require, verify_files
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = "sealos-k8s-offline-amd64.tar.gz"
@@ -48,6 +49,18 @@ def prepare_k9s(dest, archive, download):
         k9s_tool.check_archive(archive)
         shutil.copyfile(archive, target)
     fetch(k9s_tool.URL, target, k9s_tool.ARCHIVE_SHA, download)
+
+
+def prepare_nfs(dest, args):
+    # Do not put this server package in the node installation manifest.
+    target = dest / NFS_DEB
+    source = args.nfs_deb or next((p for p in args.debs.glob("nfs-kernel-server*.deb")
+                                   if p.is_file() and digest(p) == NFS_SHA), None)
+    if source is not None:
+        require(source.is_file() and digest(source) == NFS_SHA, "NFS 验收工具摘要错误")
+        shutil.copyfile(source, target)
+    fetch(args.mirror.rstrip("/") + "/pool/main/n/nfs-utils/" + NFS_DEB,
+          target, NFS_SHA, args.download)
 
 
 def prepare_packages(dest, args):
@@ -113,15 +126,11 @@ def build(args):
     require(not output.exists(), f"目标已存在 {output}")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         kit = Path(tmp) / "sealos-kit"
-        scripts = kit / "scripts"
-        scripts.mkdir(parents=True)
-        for name in ("cluster.py", "offline.py", "k9s_tool.py", "reset.py", "reset_network.py",
-                     "profiles.py", "worker.py", "removal.py", "access.py", "rejoin.py",
-                     "storage_check.py", "fetch-kit.py", "roundtrip.py", "acceptance.py",
-                     "egress-check.sh", "nfs-fixture.sh"):
-            shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+        kit.mkdir()
+        (kit / "k8s.py").write_bytes(singlefile.render())
         shutil.copyfile(ROOT / "README.md", kit / "README.md")
         prepare_k9s(kit / "tools", args.k9s_archive, args.download)
+        prepare_nfs(kit / "tools", args)
         prepare_packages(kit / "host-packages", args)
         verify_files(kit / "host-packages", host=True)
         extra_packages(kit, args)
@@ -163,6 +172,7 @@ if __name__ == "__main__":
     source.add_argument("--base-dir", type=Path, help="已解包的 v1.0.0 根目录")
     source.add_argument("--overlay", action="store_true", help="打包脚本、文档、K9s 和系统依赖，集群扩容需配合原包")
     parser.add_argument("--k9s-archive", type=Path, help="本地 K9s Linux amd64 官方 tar.gz")
+    parser.add_argument("--nfs-deb", type=Path, help="固定版本的 Jammy amd64 NFS 验收工具")
     parser.add_argument("--debs", type=Path, default=Path("debs"), help="六个 Jammy 包的缓存目录")
     parser.add_argument("--host-packages", type=Path, help="替换默认系统依赖，包含完整校验清单")
     parser.add_argument("--rpms", type=Path, help="Rocky 9.0 锁定 RPM 缓存目录")

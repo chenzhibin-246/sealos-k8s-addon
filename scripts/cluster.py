@@ -18,8 +18,10 @@ import subprocess as sp
 import sys
 import tarfile
 import tempfile
+import time
 
 import access
+import host_probe
 import rejoin
 import profiles
 import k9s_tool
@@ -39,8 +41,36 @@ RELEASES = {"cilium": "1.19.4", "csi-driver-nfs": "4.13.6",
             "ingress-nginx": "4.15.1", "metrics-server": "3.13.1"}
 
 
+API_RETRIES = 0
+TRANSIENT_GET = re.compile(
+    r"client\.timeout exceeded|context deadline exceeded|i/o timeout|"
+    r"tls handshake timeout|connection reset by peer|timeout awaiting response headers",
+    re.I)
+
+
 def kube(*args, **kwargs):
-    return read("kubectl", "--kubeconfig", CONFIG, "--request-timeout=20s", *args, **kwargs)
+    """Retry transport failures only for read-only gets, never replay a mutation."""
+    global API_RETRIES
+    cmd = ("kubectl", "--kubeconfig", CONFIG, "--request-timeout=20s", *args)
+    if args[:1] != ("get",) or kwargs:
+        return read(*cmd, **kwargs)
+    # Record a bounded operation label rather than stderr, request credentials or payload.
+    label = " ".join(str(arg) for arg in args[:4]).split("?", 1)[0][:128]
+    for attempt in range(4):
+        try:
+            return read(*cmd, stderr=sp.PIPE, timeout=30)
+        except (sp.CalledProcessError, sp.TimeoutExpired) as exc:
+            transient = isinstance(exc, sp.TimeoutExpired) or TRANSIENT_GET.search(str(exc.stderr))
+            if not transient or attempt == 3:
+                exc.api_operation = label
+                exc.api_attempts = attempt + 1
+                print(f"kubectl {label} 失败，尝试 {attempt + 1} 次", file=sys.stderr, flush=True)
+                raise
+            API_RETRIES += 1
+            delay = 2 ** attempt
+            print(f"只读 API 查询暂时失败，{delay} 秒后重试 {attempt + 1}/3，kubectl {label}",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
 
 
 def get(*args):
@@ -394,9 +424,65 @@ def verify(ip, tests=()):
     print("验收通过", len(nodes), "个节点", flush=True)
 
 
+def check_host(ip, role, *, live=False, remote_host=False, stage_bytes=0, log=None):
+    """Probe deployment prerequisites without requiring a running node to be empty."""
+    label = ("Worker" if role == "worker" else "Master") + " " + ipv4(ip)
+
+    def emit(line):
+        print(line, flush=True)
+        if log is not None:
+            print(line, file=log, flush=True)
+
+    emit(f"\n=== {label} 主机部署条件检查（只读） ===")
+    try:
+        if remote_host:
+            cmd = ssh(ip, ["python3", "-I", "-B", "-", ip])
+            facts = json.loads(read(*cmd, input=host.resource("host_probe.py"), timeout=60))
+        else:
+            facts = host_probe.collect(ip)
+        rows = host_probe.evaluate(facts, role, live, stage_bytes)
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError) as exc:
+        emit(f"[FAIL] {label} 采集失败 {type(exc).__name__}")
+        raise RuntimeError(f"{label} 无法完整检查，请核对 SSH、Python 和系统工具") from exc
+    for status, item, value in rows:
+        emit(f"[{status}] {item}  {value}")
+    failed = [item for status, item, _ in rows if status == "FAIL"]
+    require(not failed, f"{label} 不满足部署条件，停止操作。未通过项 " + "、".join(failed))
+    warnings = [item for status, item, _ in rows if status == "WARN"]
+    summary = (f"{facts['os']} {facts['version']} {facts['arch']}，CPU {facts['cpu']}，"
+               f"内存 {facts['ram']/host_probe.GIB:.2f} GiB，/var/lib 可用 "
+               f"{facts['disk']/host_probe.GIB:.1f} GiB，内核 {facts['release']}，"
+               f"swap 关闭，提醒 {', '.join(warnings) or '无'}")
+    emit(f"[PASS] {label} 基础条件通过。{summary}")
+    return summary
+
+
+def check_environment(master, worker=None):
+    if os.path.lexists(STATE / "cluster.uid"):
+        uid, nodes = guard(master)
+        if worker:
+            require(worker in nodes and nodes[worker]["role"] == "worker",
+                    "指定地址不是当前集群的 Worker，扩容预检请使用 add-worker --plan")
+        check_host(master, "reinstall" if worker else "master", live=True)
+        print("当前 kube-system UID", uid)
+        if worker:
+            check_host(worker, "worker", live=True, remote_host=True)
+            print("当前 Worker UID", nodes[worker]["uid"])
+        print("已完成现有节点只读检查。日常验收使用 verify，双节点测试重建使用 roundtrip。")
+        return
+    require(not worker, "双节点检查仅适用于已有集群。新主机只需指定 --master-ip")
+    if not any(os.path.lexists(p) for p in (BASE, host.DEPS, KIT / "tools")):
+        check_host(master, "master")
+        host.clean_host()
+        print("空机基础检查通过。未提供离线包，尚未验证依赖和镜像，请在完整包目录执行 install。")
+        return
+    install(master, check=True)
+
+
 def install(ip, resume=False, check=False):
     marker = STATE / "bootstrap.pending.json"
     if not resume:
+        check_host(ip, "master")
         host.clean_host()
     host.files_to_send()
     k9s_tool.preflight()
@@ -460,7 +546,7 @@ def add_command(role, addresses):
 
 
 def remote(node, master, action):
-    cmd = ["python3", "-B", node["stage"] + "/scripts/offline.py", action, node["ip"], master]
+    cmd = ["python3", "-B", *host.staged_program(node["stage"]), action, node["ip"], master]
     if action != "check":
         cmd.append(node["machine"])
     if action == "tls" and node.get("worker_admin_sha"):
@@ -486,6 +572,9 @@ def stage(master, node, names):
         '. /etc/os-release; printf "%s\\n" "$ID" "$VERSION_ID" "$(uname -m)"']), timeout=30)
     root, packages = profiles.select(KIT, fingerprint)
     sources = [name for name in names if not name.startswith("host-packages/")]
+    size = sum((KIT / name).stat().st_size for name in sources)
+    size += sum((root / name).stat().st_size for name in packages)
+    check_host(ip, node["role"], remote_host=True, stage_bytes=size)
     folder = read(*ssh(ip, ["mktemp", "-d", "/var/tmp/sealos-join.XXXXXXXXXX"]))
     require(re.fullmatch(r"/var/tmp/sealos-join\.[a-zA-Z0-9]{10}", folder),
             "远端临时目录异常")
@@ -589,7 +678,7 @@ def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
     for address in staged:
         rejoin.consume(ip, address, ssh)
     cmd = add_command(role, addresses)
-    targets = [{"ip": addr} for addr in addresses]
+    targets = [{"ip": addr, "role": role} for addr in addresses]
     job = {"uid": uid, "master": ip, "role": role, "targets": targets}
     try:
         for node in targets:
@@ -630,6 +719,8 @@ def reset_or_reinstall(args):
     ip, expected = args.master_ip, args.expect_cluster_uid
     require(args.plan or expected, "先使用 --plan 核对目标，再传 --expect-cluster-uid 确认删除")
     if reset.JOURNAL.exists():
+        # A pending reset may already have restored host defaults. Finish it
+        # without expecting live Kubernetes settings. install() checks again.
         reset.pending(ip, expected, args.plan)
     else:
         uid, nodes = guard(ip)
@@ -641,6 +732,7 @@ def reset_or_reinstall(args):
         require(not volumes or args.plan or args.allow_storage_loss,
                 "存在 PV/PVC，拒绝清理。核对备份和存储回收策略后才可使用 --allow-storage-loss")
         if args.action == "reinstall":
+            check_host(ip, "reinstall", live=True)
             rejoin.precheck(ip, uid, ssh)
         reset.execute(ip, uid, get("svc", "-A")["items"], args.plan, args.allow_storage_loss)
     if not args.plan and args.action == "reinstall":
@@ -658,6 +750,8 @@ def cli():
                  "add-master", "add-worker", "finish-add", "remove-worker", "reset", "reinstall"):
         sub = actions.add_parser(name)
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
+        if name == "check":
+            sub.add_argument("--worker-ip", type=ipv4, help="同时检查当前集群的 Worker，不移除节点")
         if name in ("reset", "reinstall"):
             sub.add_argument("--plan", "--dry-run", action="store_true", help="预演并显示目标集群 UID")
             sub.add_argument("--expect-cluster-uid", help="确认要删除的 kube-system UID")
@@ -699,7 +793,7 @@ def cli():
             storage_check.test(ip, guard(ip)[1], args.nfs_server, args.nfs_share, CONTROLLER, CONFIG)
         return
     if args.action == "check":
-        install(ip, check=True)
+        check_environment(ip, args.worker_ip)
         return
     with open("/run/sealos-k8s-addon.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -724,7 +818,7 @@ def cli():
             install(ip, resume=args.action == "resume")
 
 
-if __name__ == "__main__":
+def main():
     try:
         cli()
     except (OSError, RuntimeError, ValueError, KeyError, IndexError, StopIteration,
@@ -732,3 +826,7 @@ if __name__ == "__main__":
         if os.geteuid() == 0 and PENDING.exists():
             print("保留未完成的扩容记录。核对节点后使用 finish-add，勿重复执行 add。", file=sys.stderr)
         sys.exit(f"操作失败 {exc}")
+
+
+if __name__ == "__main__":
+    main()

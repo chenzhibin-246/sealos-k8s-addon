@@ -122,6 +122,15 @@ class Lifecycle(unittest.TestCase):
         self.get = ctx.enter_context(patch.object(cluster, "get", return_value={"items": []}))
         self.execute = ctx.enter_context(patch.object(reset, "execute"))
         self.install = ctx.enter_context(patch.object(cluster, "install"))
+        self.probe = ctx.enter_context(patch.object(cluster, "check_host"))
+
+    def test_no_reset_on_host_failure(self):
+        self.probe.side_effect = RuntimeError("不满足部署条件")
+        with self.assertRaisesRegex(RuntimeError, "部署条件"):
+            cluster.reset_or_reinstall(self.args)
+        self.probe.assert_called_once_with(IP, "reinstall", live=True)
+        self.execute.assert_not_called()
+        self.install.assert_not_called()
 
     def test_wrong_or_missing_uid(self):
         for incorrect in ("", None, "wrong"):
@@ -158,6 +167,7 @@ class Lifecycle(unittest.TestCase):
     def test_reset_does_not_bootstrap(self):
         self.args.action = "reset"
         cluster.reset_or_reinstall(self.args)
+        self.probe.assert_not_called()
         self.execute.assert_called_once_with(IP, UID, [], False, False)
         self.install.assert_not_called()
 
