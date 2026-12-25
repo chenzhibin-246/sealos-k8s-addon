@@ -137,6 +137,35 @@ class Run(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "前置"):
             self.report.stage("nfs", self.fail)
 
+    def test_host_failure_prevents_download_and_destruction(self):
+        with self.assertRaises(sp.CalledProcessError):
+            self.simulate("hosts")
+        result = self.state()
+        self.assertEqual(list(result["stages"]), ["preflight", "hosts", "cleanup"])
+        self.assertEqual(result["stages"]["hosts"]["result"], "FAIL")
+        self.assertEqual(result["result"], "FAIL")
+
+    def test_check_both_existing_nodes_before_download(self):
+        with patch.object(rt.c, "check_host", side_effect=["ok", RuntimeError("Worker CPU")]) as check:
+            with self.assertRaisesRegex(RuntimeError, "Worker CPU"):
+                self.work.hosts()
+            calls = check.call_args_list
+            self.assertEqual(calls[0].args, (self.args.master_ip, "reinstall"))
+            self.assertTrue(calls[0].kwargs["live"])
+            self.assertEqual(calls[1].args, (self.args.worker_ip, "worker"))
+            self.assertTrue(calls[1].kwargs["remote_host"])
+            self.assertTrue(calls[1].kwargs["live"])
+
+    def test_plan_rechecks_after_download_and_stops_on_drift(self):
+        self.work.before = {}
+        with patch.object(rt.checks, "preflight", return_value={}), \
+                patch.object(self.work, "hosts", side_effect=RuntimeError("磁盘不足")) as probe, \
+                patch.object(self.work, "command") as command:
+            with self.assertRaisesRegex(RuntimeError, "磁盘不足"):
+                self.work.plan()
+            probe.assert_called_once_with(recheck=True)
+            command.assert_not_called()
+
     def test_stop_before_removal(self):
         with self.assertRaises(sp.CalledProcessError):
             self.simulate("integrity")

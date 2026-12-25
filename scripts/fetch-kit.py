@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and verify a GitHub Release via the public link or official assets API."""
+"""联网下载 GitHub Release 并校验，默认下载完整包。此命令不会安装或重装集群。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl

@@ -53,18 +53,32 @@ def scope(target):
                       c.get("volumeattachments")["items"], c.get("pv")["items"])
 
 
+def mirror_hash(target):
+    name = "kube-sealos-lvscare-" + target["name"]
+    pod = c.get("-n", "kube-system", "pod", name)
+    meta = pod["metadata"]
+    refs = [r for r in meta.get("ownerReferences", []) if r.get("controller")]
+    mirror = meta.get("annotations", {}).get("kubernetes.io/config.mirror", "")
+    require(meta["name"] == name and meta["namespace"] == "kube-system"
+            and pod["spec"]["nodeName"] == target["name"] and len(refs) == 1
+            and refs[0]["kind"] == "Node" and refs[0]["uid"] == target["uid"]
+            and re.fullmatch("[0-9a-f]{32}", mirror), "无法锁定目标 Worker 的 lvscare 静态 Pod")
+    return mirror
+
+
 def call(job, action):
     ip, stage = job["target"]["ip"], job["stage"]
     require(re.fullmatch(r"/var/tmp/sealos-join\.[a-zA-Z0-9]{10}", stage), "临时目录异常")
     if action in ("stage", "finish"):
-        src = sp.check_output(["tar", "-C", KIT, "-cf", "-", "scripts/worker.py",
-                               "scripts/offline.py", "scripts/reset_network.py"])
+        files = ([c.host.ENTRY.name] if c.host.ENTRY else
+                 ["scripts/worker.py", "scripts/offline.py", "scripts/reset_network.py"])
+        src = sp.check_output(["tar", "-C", KIT, "-cf", "-", "--", *files])
         check = ("from pathlib import Path; import sys; p=Path(sys.argv[1]); "
                  "sys.exit(0 if p.resolve()==p and p.stat().st_uid==0 and "
                  "p.stat().st_mode & 0o077==0 and not (p/'scripts').is_symlink() else 1)")
         run(*c.ssh(ip, ["python3", "-B", "-c", check, stage]), timeout=20)
         sp.run(c.ssh(ip, ["tar", "-C", stage, "-xf", "-"]), input=src, check=True, timeout=60)
-    run(*c.ssh(ip, ["python3", "-B", stage + "/scripts/worker.py", action]),
+    run(*c.ssh(ip, ["python3", "-B", *c.host.staged_program(stage, removal=True), action]),
         input=json.dumps(job), timeout=300)
 
 
@@ -136,6 +150,9 @@ def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=F
     require(not cancel, "没有可取消的移除任务")
     uid, nodes = c.guard(master)
     target = check_target(nodes, address, expected, plan)
+    if prepare_rejoin:
+        c.check_host(master, "master", live=True)
+        c.check_host(address, "worker", live=True, remote_host=True)
     name = target["name"]
     print("集群 UID", uid, "目标 Worker", address, name, "Node UID", target["uid"], flush=True)
     require(not c.get("node", name)["spec"].get("unschedulable"), "节点已被其他操作封锁")
@@ -152,7 +169,7 @@ def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=F
                "remaining": {a: n["uid"] for a, n in nodes.items() if a != address},
                "masters": [a for a, n in nodes.items() if n["role"] == "master"],
                "ca": digest(Path(c.CA)), "admin": digest(Path(c.CONFIG)),
-               "pods": pods, "services": services()}
+               "pods": pods, "services": services(), "lvscare": mirror_hash(target)}
         call(job, "stage")
         if prepare_rejoin:
             job["rejoin"] = rejoin.check(master, target, retire, c.ssh)
@@ -170,6 +187,7 @@ def remove(master, address, expected, plan=False, cancel=False, prepare_rejoin=F
         require(c.guard(master) == (uid, nodes) and scope(target) == pods and
                 c.get("node", name)["spec"].get("unschedulable"), "驱逐后节点或工作负载发生变化")
         job["services"] = services()
+        require(mirror_hash(target) == job["lvscare"], "lvscare 静态 Pod 身份变化")
         call(job, "recheck")
         record(job)
         with tempfile.TemporaryFile() as confirm:
