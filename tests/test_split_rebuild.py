@@ -2,6 +2,7 @@ from contextlib import nullcontext
 import hashlib
 import io
 import os
+import runpy
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -107,6 +108,18 @@ class SplitRebuild(unittest.TestCase):
             sums.write_text("\n".join(bad))
             with self.assertRaises(RuntimeError):
                 media.pins("v1.8.0", sums)
+
+    def test_release_catalog_in_entry_contains_archives_only(self):
+        files = runpy.run_path(str(ROOT / "k8s.py"))["FILES"]
+        for tag in ("v1.8.0", "v1.8.1"):
+            with self.subTest(tag=tag):
+                published = media.pins(tag, ROOT / "releases" / tag / "SHA256SUMS")
+                self.assertEqual(len(published), 4)
+                self.assertNotIn("k8s.py", files["release/" + tag])
+                with patch.object(host, "EMBEDDED", files):
+                    self.assertEqual(media.pins(tag), published)
+                    args = rt.arguments(COMMON + OLD + ["--split-release", tag])
+                    self.assertTrue(args.separate and args.isolate)
 
     def test_worker_transfer_over_real_pipes(self):
         src, dst = self.root / "worker", self.root / "master"

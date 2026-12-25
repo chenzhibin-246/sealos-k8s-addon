@@ -37,8 +37,8 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
   增加 Master       add-master     python3 k8s.py add-master --master-ip 192.168.7.10 --ips 192.168.7.11 192.168.7.12
   联网获取分包      download       用 --asset 指定文件名，同时提供版本和可信的 SHA256
-  分包自动备料      fresh          --split-release v1.8.0，可用 --source-on-worker 指定 Worker 联网
-  已有双节点重建    roundtrip      --split-release v1.8.0 或 --offline-dir，核对两个 UID 后清理并执行 15 阶段首装
+  分包自动备料      fresh          --split-release v1.8.1，可用 --source-on-worker 指定 Worker 联网
+  已有双节点重建    roundtrip      --split-release v1.8.1 或 --offline-dir，核对两个 UID 后清理并执行 15 阶段首装
 
 只想检查两台已入群的机器时，给 check 加 --worker-ip 192.168.7.20。
 首次安装、扩容和重装自动检查主机。分包首装后请保留任务中的 sealos-kit/ 工作目录，用于验收与扩容。
@@ -164,7 +164,11 @@ def render(profile=None):
     files = {name: (SOURCE / name).read_text(encoding="utf-8") for name in BUNDLED}
     files["base.pins"] = "\n".join(pins) + "\n"
     for path in sorted((SOURCE.parent / "releases").glob("v*/SHA256SUMS")):
-        files["release/" + path.parent.name] = path.read_text(encoding="ascii")
+        # The published manifest also checks the entrypoint itself. Embed only
+        # the archive pins so regenerating after publication stays byte-identical.
+        lines = path.read_text(encoding="ascii").splitlines(keepends=True)
+        files["release/" + path.parent.name] = "".join(
+            line for line in lines if line.rstrip("\n")[64:] != "  k8s.py")
     lines = [f"    {name!r}: {literal(data)}," for name, data in files.items()]
     source = TEMPLATE.replace("@LIBS@", repr(LIBS)).replace("@FILES@", "\n".join(lines))
     compile(source, "k8s.py", "exec")

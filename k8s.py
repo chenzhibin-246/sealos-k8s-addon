@@ -18,8 +18,8 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
   增加 Master       add-master     python3 k8s.py add-master --master-ip 192.168.7.10 --ips 192.168.7.11 192.168.7.12
   联网获取分包      download       用 --asset 指定文件名，同时提供版本和可信的 SHA256
-  分包自动备料      fresh          --split-release v1.8.0，可用 --source-on-worker 指定 Worker 联网
-  已有双节点重建    roundtrip      --split-release v1.8.0 或 --offline-dir，核对两个 UID 后清理并执行 15 阶段首装
+  分包自动备料      fresh          --split-release v1.8.1，可用 --source-on-worker 指定 Worker 联网
+  已有双节点重建    roundtrip      --split-release v1.8.1 或 --offline-dir，核对两个 UID 后清理并执行 15 阶段首装
 
 只想检查两台已入群的机器时，给 check 加 --worker-ip 192.168.7.20。
 首次安装、扩容和重装自动检查主机。分包首装后请保留任务中的 sealos-kit/ 工作目录，用于验收与扩容。
@@ -8237,8 +8237,12 @@ pass '本地系统依赖安装完成；请重新运行主机预检。'
     'base.pins': r'''8aff53f822c3bc35f972849300b99d2b436d4b3f72ee75c60b8c36ac47f04764
 8600a385dd5f3622ca993141523ab1367ec9db38dd166807e316930e5fc17c9c
 ''',
-    'release/v1.8.0': r'''0243595218b8b7f0d64b2ebdc3993b0abd3e6bf4ae1c2fceaad6b8fe2abaaf8d  k8s.py
-8437466aa34bb54f6de70ca141a891a24f9e6b64fc8e40a85b177682bb312ff2  sealos_5.1.1_linux_amd64.tar.gz
+    'release/v1.8.0': r'''8437466aa34bb54f6de70ca141a891a24f9e6b64fc8e40a85b177682bb312ff2  sealos_5.1.1_linux_amd64.tar.gz
+c69c8cf81167bdfb77133781bd19acc091bf4ad2bd453ea3bd133273c1c70fca  kubernetes-v1.33.6.tar
+52930e620e6f2e4ef3abc23b790798a9e79b696fe67e6f190797cdf2ed0306eb  k8s-addons-amd64.tar.gz
+f906531ece6daf211f295f527d04545ef62441f257b6c83d3ee97d398cb34798  linux-packages-amd64.tar.gz
+''',
+    'release/v1.8.1': r'''8437466aa34bb54f6de70ca141a891a24f9e6b64fc8e40a85b177682bb312ff2  sealos_5.1.1_linux_amd64.tar.gz
 c69c8cf81167bdfb77133781bd19acc091bf4ad2bd453ea3bd133273c1c70fca  kubernetes-v1.33.6.tar
 52930e620e6f2e4ef3abc23b790798a9e79b696fe67e6f190797cdf2ed0306eb  k8s-addons-amd64.tar.gz
 f906531ece6daf211f295f527d04545ef62441f257b6c83d3ee97d398cb34798  linux-packages-amd64.tar.gz
