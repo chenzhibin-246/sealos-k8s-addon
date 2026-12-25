@@ -24,9 +24,45 @@ python3 /path/to/scripts/fetch-kit.py --version v1.3.0 --jobs 8 \
   --sha256 d5dbc800547312de001e0b1a0325b928f22d19a8ac6c2ae9da3882b772af82fc
 ```
 
-下载器检查发布校验文件、HTTPS 分段范围和合并后的完整摘要。失败后重跑相同命令可续传。保留两倍归档大小的空间。目标主机离线安装不调用下载器。
+下载器优先使用 GitHub Release 直链，连接超时或 HTTP 错误时在直链和官方 API 间有限重试。API 路径核对版本、发布状态、附件来源和可用的摘要。所有路径检查发布校验文件、HTTPS 分段范围和合并后的完整摘要。校验冲突直接停止。单独使用下载器时，网络中断后在原目录重跑相同命令可续传。保留两倍归档大小的空间。目标主机离线安装不调用下载器。
 
-### 适用范围
+## 一条命令重装并验收双节点测试集群
+
+**此操作会删除原集群、etcd 数据和旧部署密钥。** 只用于本项目管理的专用测试环境。首台 Ubuntu 22.04 Master 和一个 Worker 均须 Ready，主机之间的 SSH 信任及部署密钥须有效。支持 Rocky Linux 9.0 Worker。发现额外命名空间、业务工作负载、PV、PVC、StorageClass 或未完成的操作会中止。检查仅覆盖脚本识别的资源，运行前请确认没有需要保留的数据，操作期间不要并发变更集群。
+
+在 Master 上使用包含 `scripts/roundtrip.py` 的本仓库检出目录。入口脚本从 GitHub Release 下载并运行指定版本完整包中的 `cluster.py`。下面选用已发布的 [v1.3.1](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.3.1)，该版本自身没有外层入口。准备至少 5 GiB 空闲工作空间，另留足重装时的镜像空间。使用 root，脚本和任务目录应位于集群清理范围之外。
+
+先用 `kubectl get ns kube-system -o jsonpath='{.metadata.uid}'` 和 `kubectl get nodes -o custom-columns='NAME:.metadata.name,IP:.status.addresses[0].address,UID:.metadata.uid'` 核对目标。下例中的两个私网 IP 和两个 UID 必须替换为本次确认的值。不要在自动重试中动态读取新 UID 作为销毁许可。
+
+```bash
+python3 -B -u scripts/roundtrip.py \
+  --master-ip 192.168.7.10 --worker-ip 192.168.7.20 \
+  --expect-cluster-uid 11000000-0000-0000-0000-000000000000 \
+  --expect-node-uid 22000000-0000-0000-0000-000000000000 \
+  --version v1.3.1 --sha256 83c345385d78cafafbecd01280eb8394b7e334db265f3322a49b5e6c77e528b7 \
+  --jobs 8 --isolate --test-nfs
+```
+
+如需断开 SSH 后继续，在同一条命令的 `python3` 前加上 `systemd-run --working-directory="$PWD" -p StandardInput=null -p Restart=no`。用 `journalctl -u <输出的单元名> -f` 查看进度。后台提交成功只表示已启动，以任务目录中 `state.json` 的最终结果为准。
+
+1. 再次核验 kube-system UID、Worker UID、节点身份和工作负载。下载完整包，核对指定 SHA256、发布校验文件、归档路径、系统依赖、K9s 和离线镜像清单。下载阶段需要联网。身份或摘要不一致会在移除节点前退出。
+2. 检查两端系统依赖和存储验收条件，执行移除预演。可选的 `--isolate` 使用各自的临时 nftables 表限制两端默认网卡新建的公网连接。保留管理连接、私网、Pod 网络和必要的时钟、地址配置流量。要求单一 IPv4 默认出口、无 IPv6 默认路由、systemd 和 nft。加入前后检查拦截计数，结束时删除本轮规则，另有 45 分钟自动过期定时器。此选项不隔离内网代理服务。
+3. 依次执行 `remove-worker --prepare-rejoin`、`reinstall`、`add-worker`。核验原控制面、限时重加授权、新集群 UID、新 CA、节点身份变更、部署密钥轮换和其他 SSH 授权保持不变。安装及扩容阶段仅使用已校验的包和集群内网。
+4. 运行 `verify --smoke --k9s-ui`，核对真实 K9s 节点及 Pod 界面、Pod IP、DNS、Ingress 和 NodePort。检查 etcd、API、证书、运行时、Sealos 仓库鉴权、Helm、Cilium/Hubble、CSI 注册、Metrics Server 和 Pod 指标覆盖。
+5. 组件检查成功后才执行 NFS 动态供给。Master 写随机标记，删除写入 Pod，Worker 重新挂载并读回。检查回收、最终节点健康、事件、包内文件完整性及清理结果。NFS 直接依赖当前进程已完成的阶段，无需等待整个任务退出。
+
+### NFS 验收方式
+
+- `--test-nfs` 在备料阶段通过 APT 下载锁定的 Ubuntu Jammy amd64 `nfs-kernel-server=1:2.6.1-1ubuntu1.2` 并检查 SHA256。也可加 `--nfs-deb /绝对路径/包.deb` 指定相同文件。只解包使用，不安装常驻服务。Master 须支持 nfsd、mount/net 命名空间及 socat，Worker 的 SSH 服务须允许仅回环地址的反向端口转发，两端均需空闲的 TCP 2049 且无现有 NFS 挂载。临时服务通过回环和 SSH 隧道进行跨节点 CSI 验收，结束后检查导出目录、监听和挂载。此模式不验证外部存储设备。
+- 要测试真实后端，请将 `--test-nfs` 替换为 `--nfs-server 192.168.7.30 --nfs-share /dedicated-test`。使用两端都能访问并允许动态创建和删除子目录的专用 NFSv4.1 共享。
+
+### 查看结果及处理失败
+
+入口打印本轮绝对目录，默认为 `/opt/sealos-release/run-<随机值>`。也可用 `--run-dir` 指定仅 root 可写的父目录下全新绝对路径。每次运行独占执行锁，标准输入关闭。任务目录保留完整包、解包后的 `sealos-kit/`、文件清单 `manifest.json`、分阶段日志，以及每个阶段原子更新的 `state.json` 和 `report.md`。日志和报告包含内部地址等环境信息，请限制访问。
+
+只有所有阶段和清理都通过才返回 0 并报告 `PASS`。普通异常会写入失败阶段和退出码，跳过后续业务步骤并尝试清理临时设施。异常断电、强制杀进程等情况可能留下 `RUNNING`。这时请先核实主机、日志、限时凭据和集群实际状态。重装没有自动回滚，脚本不会复用旧任务目录、自动放宽存储检查或重放已执行的销毁步骤。
+
+## 适用范围
 
 - 混合包面向 Ubuntu Server 22.04 和 Rocky Linux 9.0 x86_64。已实测 Ubuntu 首台 Master 和 Rocky 9.0 Worker。单机 reset/reinstall 的适用范围不变。使用 systemd、Python 3.9+ 标准库、Bash、OpenSSH 服务端和客户端、OpenSSL、curl、tar、iproute2、iptables、kmod、procps 和系统包管理器。要求 root 私钥登录 TCP 22，首台主机允许经私网 IP 连接自身。脚本不修改 sshd 策略。
 - 所有节点均使用同一套主机检查，至少 2 核、2 GiB，实际运行全部组件应留出更多内存。关闭 swap，校准时间，检查 Cilium 内核能力，留足镜像、容器和日志空间。初装入口不会清除历史集群或修改云安全组。主动销毁集群请使用下文的 reset 或 reinstall。

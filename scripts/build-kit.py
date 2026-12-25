@@ -117,7 +117,8 @@ def build(args):
         scripts.mkdir(parents=True)
         for name in ("cluster.py", "offline.py", "k9s_tool.py", "reset.py", "reset_network.py",
                      "profiles.py", "worker.py", "removal.py", "access.py", "rejoin.py",
-                     "storage_check.py", "fetch-kit.py"):
+                     "storage_check.py", "fetch-kit.py", "roundtrip.py", "acceptance.py",
+                     "egress-check.sh", "nfs-fixture.sh"):
             shutil.copyfile(ROOT / "scripts" / name, scripts / name)
         shutil.copyfile(ROOT / "README.md", kit / "README.md")
         prepare_k9s(kit / "tools", args.k9s_archive, args.download)
