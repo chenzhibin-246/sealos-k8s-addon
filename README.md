@@ -20,7 +20,9 @@
 | 增加节点 | `add-worker` 或 `add-master` | 保留正式任务中整个 `sealos-kit/` 或旧完整目录。加 `--plan` 可预演 |
 | 只补装 K9s | `install-k9s` | 增量包或完整包 |
 | 移除 Worker | `remove-worker` | 正式任务的 `sealos-kit/` 或旧完整目录。先用 `--plan` 核对目标 |
-| 删除或重建单节点集群 | `reset` 或 `reinstall` | 正式任务的 `sealos-kit/` 或旧完整目录。这两个操作删除旧集群 |
+| 仅清除单节点集群 | [`reset --offline-dir`](docs/DEPLOYMENT.md#p22) | 本版入口和本地四包，先预演，再按原 UID 删除。也可直接用原维护目录的 reset |
+| 删除并重装单节点集群 | `reinstall` | 正式任务的 `sealos-kit/` 或旧完整目录。会删除旧集群 |
+| 双机清理后先装单机再扩容 | [`roundtrip --single-then-expand --offline-dir`](docs/DEPLOYMENT.md#p23) | 专用双节点测试环境，用本地四包，一份总报告和四份子报告 |
 | 用旧版完整包重建专用双节点测试集群 | `roundtrip` | `--archive` 使用本地完整包，`--version` 从 GitHub 下载。需要完整包 SHA256 和 NFS 验收方式 |
 | 仅在联网机下载文件 | `download` | 单文件。不会修改集群 |
 
@@ -266,6 +268,12 @@ k9s --kubeconfig /etc/kubernetes/admin.conf --readonly -c nodes
 
 ## 扩容现有集群
 
+单机四分包首装后建议按[保留集群加节点](docs/DEPLOYMENT.md#p14)操作。从本版正式 `sealos-kit/k8s.py` 给专用单机集群第一次加一台 Worker 时，脚本默认执行完整验收。可显式指定 `--expect-cluster-uid`、`--isolate --test-nfs --run-dir`。公网限制覆盖原 Master 和目标节点，保留私网和管理回包。预演时只用 `--plan`，正式命令再加这些运行选项。
+
+完整验收记录扩容前后的集群、Master、证书及控制面容器身份，加入期间采样 API，核对 K9s、双向网络、Ingress、指标、镜像和 NFS。临时 RWX 卷由 Master 写入、Worker 重挂读回，最后回收。请保存 `report.md`、`report.tar.gz`、`report.tar.gz.sha256`。若已加入成功但验收失败，请检查现场，勿重复执行加入。
+
+完整验收仅限无业务和持久卷的专用测试集群。已有业务可选 `--basic` 执行常规扩容，跳过临时隔离、NFS 和独立报告。其他规模的扩容可加 `--isolate` 或 `--run-dir` 生成基础报告，只限制原首台 Master 和新增主机。`--basic` 和 `--plan` 都不能与隔离、NFS 或报告选项混用。
+
 只在原始 Master 上运行。保留 `/root/.sealos/default/Clusterfile`、`/var/lib/sealos`、`/var/lib/sealos-k8s-setup`、部署密钥、`/etc/kubernetes/admin.conf` 和正式任务目录（或旧完整包目录）。已有旧流程建立的集群须具备匹配的 cluster.uid、正常的四个组件及已启用的 kubelet 服务端证书引导。
 
 ### 新节点准备
@@ -345,6 +353,14 @@ python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
 - 先 cordon、drain 并再次核对，随后仅调用 `sealos delete --nodes`。确认两侧清单已一致移除目标后才清理残留并验收剩余节点。Rocky 旧版 nft 的兼容处理仅限 IPVS 已清空、没有原生 kube-proxy 表且报错符合已知版本问题的情况，收尾仍检查规则、接口和 BPF。
 - 若保留 `/var/lib/sealos-k8s-setup/remove.pending.json`，先检查节点、Clusterfile 和日志。两侧都已移除时用原命令继续收尾，不重复调用删除。若删除尚未开始、成员与工作负载均未变，在原命令末尾增加 `--cancel` 核验并恢复调度。若只完成部分步骤，保留现场，切勿手工删除任务记录或使用全局 reset。
 
+### 从本地四分包清理或重建
+
+**删除会丢失旧集群。先备份并确认主机和 UID。** 只剩 Master 时，[四分包卸载](docs/DEPLOYMENT.md#p22)可使用 `k8s.py reset --offline-dir`，先加 `--plan`，核实后改为 `--expect-cluster-uid`。无需手工组装工具目录，分包、临时清理工具和验收报告分别管理。
+
+需要对可清空的原 Master 和 Worker 做[单机首装再扩容回归](docs/DEPLOYMENT.md#p23)时，使用 `roundtrip --single-then-expand --offline-dir`，提供旧集群和 Worker 的 UID、两台私网 IP 和可信 Worker 主机指纹。加 `--plan` 只做四阶段预演。正式运行会在双机预检通过后限制公网出站，移除 Worker、重置 Master、单机首装、轮换部署密钥并重新加入 Worker。主报告有 10 个阶段，另存清理、空机预检、单机与扩容报告。只在重建时换集群 UID，后续扩容须保持这个新 UID。运维入口保存在 `single/sealos-kit/k8s.py`。原双机 15 阶段命令保持兼容。
+
+`remove-worker --prepare-rejoin` 在移除前核对原 Master 的标准部署指纹清单，重加时先确认当前密钥可登录，再回收匹配的旧授权和两小时临时授权。主机身份密钥和普通登录授权保留。Rocky 上若卸载时内核暂时占用 Kubernetes ipset，脚本只在 IPVS 已空且不存在原生集群表时做有限重试。持续失败会保留移除记录，按上文处理。
+
 ## 验收集群
 
 ```bash
@@ -365,6 +381,18 @@ python3 k8s.py verify --master-ip 192.168.7.10 \
 ```
 
 测试使用独立的随机命名空间和 StorageClass 创建 32 MiB RWX PVC。Master 写入后删除原 Pod，逐台 Worker 重挂读取同一标记。没有 Worker 时在 Master 重挂。完成后核对 PV 回收并清理测试资源。中断时按输出的 sealos-csi-* 名称核对回收情况。使用系统服务运行测试时脚本显式指定管理员 kubeconfig。
+
+### 双机扩容后独立复验 NFS
+
+在本版分包首装保留的 `sealos-kit/` 内运行。限一台 Master 和一台 Worker 的空闲专用集群。复验会临时限制两机公网出站，并动态申请和回收一个 32 MiB RWX 测试卷。无需重装或重新加入节点。
+
+```bash
+python3 -I -B -u k8s.py verify --master-ip 192.168.7.10 \
+  --worker-ip 192.168.7.20 --test-nfs \
+  --run-dir "/opt/nfs-verify-$(date +%Y%m%d-%H%M%S)" </dev/null
+```
+
+查看本次目录 `report.md` 的 5 项结果。`nfs.json` 记录调度主机、标记摘要和回收结果。写入与读回 Pod 都须正常退出。该测试使用回环 NFSv4.1 和 SSH 隧道，业务共享另按[存储验收步骤](docs/DEPLOYMENT.md#p18)核验。
 
 ## 一键清理和离线重装
 
@@ -417,7 +445,7 @@ python3 -I -B -u /opt/kit/k8s.py roundtrip \
 
 1. 准备时先核对双机、旧 UID、主机指纹、工作负载和存储，再按[分包下载规则](#从-github-获取四个分包)取文件。也可将 `--split-release v1.8.1` 改为 `--offline-dir /opt/offline` 使用本地四个分包。入口在任务目录保留私有副本。移除前先检查 CLI、OCI、Chart、重置范围和两端离线依赖。
 2. 预演移除，通过后限制两机公网出口并复核身份。依次执行 `remove-worker --prepare-rejoin`、`reset --plan` 和 `reset`。这些操作及下载计入整个任务的耗时，发生在首装的 15 个阶段之前。
-3. 在同一进程内进入 `fresh --offline-dir`，全程使用已校验的分包。检测 Sealos 版本时用临时 HOME，保留空机检查。入口会验证限时 SSH 凭据、目标地址、机器身份和指纹，先确认新部署密钥可登录，再回收临时凭据和指定的旧授权，然后预演并重新加入 Worker。无需移动密钥。单独分步执行 `remove-worker --prepare-rejoin` 和 `reset` 后，运行 `fresh` 时省略 `--bootstrap-key` 即可使用有效凭据。新机仍需提供初始密钥。
+3. 在同一进程内进入 `fresh --offline-dir`，全程使用已校验的分包。检测 Sealos 版本时用临时 HOME，保留空机检查。入口会验证限时 SSH 凭据、目标地址、机器身份和指纹，先确认新部署密钥可登录，再回收临时凭据和自动核实的旧部署授权，然后预演并重新加入 Worker。无需移动密钥。单独分步执行 `remove-worker --prepare-rejoin` 和 `reset` 后，运行 `fresh` 时省略 `--bootstrap-key` 即可使用有效凭据。新机仍需提供初始密钥。
 4. 入口核对新集群、节点 UID 和 CA 轮换，验证 K9s、集群组件、网络及内置 NFS 跨节点读写和回收，最后解除临时隔离。检查任务目录内的 `report.md`、`state.json`、`manifest.json` 和 `egress.log`。仅在总结果和全部阶段均为 PASS 时认定成功。失败后先核实任务日志、现存节点和授权状态，切勿直接重复删除命令。
 
 ### 使用旧版完整包重建

@@ -77,7 +77,7 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 
 - 普通移除不生成额外凭据。计划重加时，在移除预演和执行中加 `--prepare-rejoin`。所有 Worker 均移除后才能重装。要求原 SSH 信任可用、OpenSSH 支持 restrict 和 expiry-time，且两机时间准确。
 - 移除完成后为该 Worker 单独生成 Ed25519 临时密钥，私钥只存于 Master 的 root 专用目录 `/root/.ssh/sealos-rejoin-<IP>/`。授权仅允许首台 Master 来源，禁用转发和 PTY，按 Worker 本地时间两小时后失效。它仍是特权登录凭据，请保护好 Master。重装前自动实测登录，剩余不到 15 分钟则停止。重装照常删除原部署私钥并生成新密钥。
-- `add-worker` 检验已信任的主机密钥、地址和 machine-id，验证新部署私钥确实可登录后，才从 Worker 回收原部署公钥和临时授权并删除本地临时目录。遗留的更早部署公钥可以在移除时用 `--retire-key SHA256:完整指纹` 显式指定，可重复。只匹配原 Master IP、固定授权选项、Ed25519、sealos-default 注释及已核实指纹，不触碰普通登录密钥。不要将云主机登录密钥作为回收目标。
+- `add-worker` 检验主机密钥、地址和 machine-id，独立登录成功才回收临时授权与同来源旧部署公钥。自动核对原 Master IP、固定选项、Ed25519 格式及 sealos-default 注释，重复或其他条目变化则停止。`--retire-key SHA256:完整指纹` 可重复，用于断言指定指纹在清单内。最终重新连接并核对保留的授权摘要和唯一部署指纹。不会替换 SSH 主机身份。
 - 已准备重加时不支持 `add-worker --plan`。超时后用可信的 `--bootstrap-key` 和 `--host-fingerprint` 重新授权。若取消重加，请核实 job.json 中对应的临时公钥后撤销该行并清理专用临时目录。时间限制只自动失效授权，不会替代文件清理。
 - 非 systemd-resolved 节点在首次启动前用临时 systemd 配置选择本地解析器。入群后移除临时配置，持久设置仅写入本机 kubelet。等待 containerd 和 CRI 都可用，再导入离线镜像。仅对 ctr/crictl 启动时的 ETXTBSY 有界重试。若仍冲突，导入线程会再次核对目标 machine-id 和制品摘要，并且仅重试一次该节点的镜像导入。其他错误仍保留扩容记录，禁止直接重复 add。
 - 新节点 kubelet 在首次启动前等待本次离线镜像全部核验通过，避免系统 Pod 早于本地导入触发公网拉取。临时 systemd 配置将单次启动超时设为 180 秒，收尾时验证原文后撤销，不改已有节点。持续检查 API 时对短暂的 readyz 抖动限时等待。lvscare 静态 Pod 可能沿用旧日志序号，诊断时请比较运行起始时间和计数变化，保留历史日志。
@@ -92,6 +92,15 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 - `fresh.Installer` 共用介质装配、版本和 Chart 检查、首台控制面安装与身份复核。`SingleMaster` 不请求 Worker 凭据，不下载、不走删除路径。预检用临时目录，正式安装保留 `sealos-kit/official.lock`、入口、两套系统依赖和镜像。入口只从内嵌资源组装，输入目录中的其他 Python 文件不参与执行。
 - 运行 `python3 -B -m unittest discover -s tests -p test_single_master.py -v`。测试使用小型模拟归档和主机替身，覆盖单机 6 阶段预检与 8 阶段首装、错误归档、身份漂移、回收隔离、K9s 验收以及扩容传输文件选择。再运行完整套件检查双机 15 阶段和旧版完整包路径。
 - 实机回归时，从空白 Ubuntu 22.04 x86_64 Master 及已校验的四个分包开始。按[单机首装](docs/DEPLOYMENT.md#p06)核对总结果、6/6 网络请求、K9s 节点和 Pod、工作目录及临时网络规则恢复。再按[扩容步骤](docs/DEPLOYMENT.md#p14)预演并增加 Rocky Worker、两台 Ubuntu Master。检查加入前后 `kube-system` UID 和原 Master Node UID 未变、新增角色、etcd 投票成员及端点、节点 Ready 与网络测试。此回归不需要重建原集群。
+
+### 单文件清理和原地扩容
+
+独立复验走 `verify --test-nfs --worker-ip …` 的 `StorageVerification`。要在没有源码的目录中实际调用生成的 `k8s.py`，覆盖参数解析后的延迟导入。仅执行 `--help` 无法验证该路径。临时 writer 和 reader 分别完成实际 I/O，以调度节点、终态、容器退出码、重启次数和日志中的随机值核对结果。检查报告中两次摘要相同，且卷、导出目录、挂载及 2049 监听均已回收。
+
+- `scripts/lifecycle.py` 由 `singlefile.py` 内嵌。`SplitReset` 从受校验的四包临时组装工具，调用原 reset 预演与受 UID 保护的清理。`Rehearsal` 先冻结分包并核对双机，再复用清理、空机检查、单机首装和 `Expansion`。子任务使用独立状态文件，在父任务锁内复测同一组临时出口规则。失败时父任务统一撤销规则。
+- `Expansion` 先核对原 UID、工作目录、存储范围和授权，再做隔离、预演和一次正式加入。用 `--basic` 调用原加入逻辑以免递归。三份 JSON 的 `proof` 应一致，节点表应增加指定目标。`continuity.jsonl` 每次 API 采样均保存原集群与控制面身份。完整验收还检查跨节点 NFS 随机标记及回收、Ingress 连续探测和近期事件。报告按白名单归档并校验。
+- `reset_network.cleanup_proxy` 只重试已知 KUBE 集合内核暂时占用。每次重试前再核对 IPVS，其他错误、原生集群表、新出现的服务和超限均失败。Worker 的 nft 0.9.8 兼容分支保留原有退出条件。清理后仍须验证网络残留。
+- 分别运行 `python3 -B -m unittest discover -s tests -p test_lifecycle.py` 和完整套件。实机按[专用双机测试](docs/DEPLOYMENT.md#p23)，核对四份子报告、双机隔离解除、三份身份记录和单机后续维护路径。不要提交日志、主机身份、验收包或密钥。
 
 ### 分包下载与重建回归
 
