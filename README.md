@@ -2,7 +2,9 @@
 
 [从零部署手册](docs/DEPLOYMENT.md) · [单机首装](#单台新主机安装) · [双机首装](#使用官方包自选版本) · [增加 Master 或 Worker](#扩容现有集群)
 
-**同一套四个分包，选一种首装命令。** 使用本仓库根目录配套的 [k8s.py](k8s.py) 与 [k8s.py.sha256](k8s.py.sha256)，另取 [v1.8.1 Release](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.8.1) 的 Sealos、Kubernetes、组件、Linux 依赖四个归档及其同名校验文件。共 10 个文件。旧发布页的脚本尚未支持 `install --offline-dir`，旧汇总清单的入口摘要也仅对应旧版。请先按[下载与校验步骤](docs/DEPLOYMENT.md#p04)在 Master 核对新入口和四个包。
+**单机首装和双机首装共用一套文件。** 从 [v1.9.0 Release](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) 下载 `k8s.py`、Sealos、Kubernetes 镜像、配套组件和 Linux 依赖，以及这五个文件各自的 `.sha256`，共 10 个安装文件。先在 Master [校验并预检](docs/DEPLOYMENT.md#p04)，单机用 `install --offline-dir`，双机用 `fresh --offline-dir`。已有本版单机集群可直接[原地加节点](docs/DEPLOYMENT.md#p14)。
+
+[PDF 部署手册](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos-k8s-addon-v1.9.0-deployment.pdf) · [手册 SHA256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos-k8s-addon-v1.9.0-deployment.pdf.sha256) · [安装文件及校验清单](releases/v1.9.0/README.md)
 
 **客户只需操作一个文件 `k8s.py`，在首台 Master 上运行。** 不用登录 Worker 执行脚本。运行 `python3 k8s.py` 只会显示用法。按场景选一行即可，无需按表中顺序操作。
 
@@ -12,8 +14,8 @@
 | 先安装一台可扩容的 Master | [`install --offline-dir /opt/offline`](#单台新主机安装) | 使用四个分包。只预检加 `--check-only`。旧完整工作目录仍可直接 `install` |
 | 只检查两台新机 | `fresh --check-only` | 入口和 Worker 登录信息。带齐分包可检查制品和两端系统依赖 |
 | 两台新机离线首装 | [`fresh --offline-dir /opt/offline`](#使用官方包自选版本) | 同一套四包和新 Worker 登录信息。也可分别指定归档 |
-| 从 Release 取四个分包并首装 | [`fresh --split-release`](#从-github-获取四个分包) | 本仓库新版入口和新机登录信息。Master 访问不了 GitHub API 时自动改由 Worker 下载 |
-| 从分包清空并重建专用双节点集群 | [`roundtrip --split-release` 或 `roundtrip --offline-dir`](#分包重建双节点集群) | 本仓库新版入口、旧集群与 Worker 的 UID、已核实的 Worker 主机指纹 |
+| 从 Release 取四个分包并首装 | [`fresh --split-release`](#从-github-获取四个分包) | v1.9.0 入口和新机登录信息。Master 访问不了 GitHub API 时自动改由 Worker 下载 |
+| 从分包清空并重建专用双节点集群 | [`roundtrip --split-release` 或 `roundtrip --offline-dir`](#分包重建双节点集群) | v1.9.0 入口、旧集群与 Worker 的 UID、已核实的 Worker 主机指纹 |
 | 使用旧版完整包安装 | [`fresh --archive`](#双节点新机一键离线首装) | 同一次构建的入口、完整包、校验文件及可信 SHA256 |
 | 检查已有 Master 和 Worker | `check --worker-ip <Worker私网IP>` | 单文件，已配置本项目的部署密钥和主机信任 |
 | 查看集群状态 | `verify` | 正式任务的 `sealos-kit/` 或旧完整目录。加 `--k9s-ui` 核对实际 K9s 只读界面 |
@@ -151,22 +153,22 @@ python3 -I -B k8s.py fresh \
 
 ## 从 GitHub 获取四个分包
 
-使用 [v1.8.1 单文件入口](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/k8s.py)，执行前用可信渠道提供的 SHA256 校验。`--split-release` 指定四个归档的发布版本。两台都是新机时，在 Ubuntu Master 上使用 root 执行以下命令。先通过 Worker 控制台运行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`，将独立核实的 `SHA256:…` 指纹存入 `WORKER_FINGERPRINT`。
+使用 [v1.9.0 单文件入口](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s.py)，执行前用可信渠道提供的 SHA256 校验。`--split-release` 指定四个归档的发布版本。两台都是新机时，在 Ubuntu Master 上使用 root 执行以下命令。先通过 Worker 控制台运行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`，将独立核实的 `SHA256:…` 指纹存入 `WORKER_FINGERPRINT`。
 
 ```bash
 python3 -I -B -u /opt/kit/k8s.py fresh \
   --master-ip 192.168.7.10 --worker-ip 192.168.7.20 \
   --bootstrap-key /root/.ssh/worker-initial --host-fingerprint "$WORKER_FINGERPRINT" \
-  --split-release v1.8.1
+  --split-release v1.9.0
 ```
 
 - `fresh` 和分包 `roundtrip` 共用下载流程。入口先探测 Master 对发布 API 的访问。探测失败时自动通过已核验的 SSH 连接让 Worker 联网，下载后经内网回传。已知只有 Worker 能访问 GitHub 时可加 `--source-on-worker`。每个文件可在 GitHub 直链和官方 API 间切换。`--jobs` 取 1 到 64，默认 8。
-- 入口内含 [v1.8.1](releases/v1.8.1/SHA256SUMS) 和 [v1.8.0](releases/v1.8.0/SHA256SUMS) 的分包摘要。只获取四个归档和四个同名校验文件。Worker 下载时先校验，Master 收到后再比对文件名、内容和可信摘要。发布页的旧入口不会替换当前程序。其他版本可用 `--release-checksums /opt/kit/SHA256SUMS` 指定已独立核实的本地清单，格式与上面的清单相同。请将清单放在 root 独占写权限的可信路径。
+- 入口内含 [v1.9.0](releases/v1.9.0/SHA256SUMS)、[v1.8.1](releases/v1.8.1/SHA256SUMS) 和 [v1.8.0](releases/v1.8.0/SHA256SUMS) 的分包摘要。只获取四个归档和四个同名校验文件。Worker 下载时先校验，Master 收到后再比对文件名、内容和可信摘要。发布页的旧入口不会替换当前程序。其他版本可用 `--release-checksums /opt/kit/SHA256SUMS` 指定已独立核实的本地清单，格式与上面的清单相同。请将清单放在 root 独占写权限的可信路径。
 - 两机均无公网时换用 `--offline-dir /opt/offline`，并提前把四个归档及校验文件放到 Master。此模式不会联网回退。用 `fresh --check-only` 可仅检查两台空机与分包。已有集群需使用下文的显式重建命令。
 
 ## 双节点新机一键离线首装
 
-本节使用旧版配套完整包。v1.8.1 请使用上面的[分包首装命令](#使用官方包自选版本)。
+本节使用旧版配套完整包。v1.9.0 请使用上面的[分包首装命令](#使用官方包自选版本)。
 
 适用于两台专用空机。在 Ubuntu 22.04 x86_64 Master 上用 root 运行一次。Worker 支持同版 Ubuntu 或 Rocky Linux 9.0 x86_64。两机要有独立的主机名、私网地址和 machine-id，互通 SSH，满足下文的主机和内网端口要求。每台 `/var/lib` 至少留 10 GiB，Master 任务目录另需 5 GiB，Worker 的 `/var/tmp` 还要能暂存离线制品。若已有集群、运行时、部署密钥或未完成任务，请先核对现状。`fresh` 不会调用 `remove-worker`、`reset` 或 `reinstall`。
 
@@ -210,10 +212,10 @@ test ! -e /opt/sealos-kit &&
 
 ### 联网下载
 
-纯离线目标机无需执行本节。联网备料机可按[统一下载清单](docs/DEPLOYMENT.md#p04)获取仓库新版入口及 v1.8.1 的四个分包和对应校验文件，也可用已核实的 `k8s.py` 逐个下载分包。将 `SHA256` 设为可信来源提供的该文件摘要。旧版完整包省略 `--asset`，旧版增量包使用 `--overlay`。
+纯离线目标机无需执行本节。联网备料机可按[统一下载清单](docs/DEPLOYMENT.md#p04)获取 v1.9.0 的脚本、四个分包和对应校验文件，也可用已核实的 `k8s.py` 逐个下载分包。将 `SHA256` 设为可信来源提供的该文件摘要。旧版完整包省略 `--asset`，旧版增量包使用 `--overlay`。
 
 ```bash
-python3 k8s.py download --version v1.8.1 --asset k8s-addons-amd64.tar.gz --sha256 "$SHA256" --jobs 8
+python3 k8s.py download --version v1.9.0 --asset k8s-addons-amd64.tar.gz --sha256 "$SHA256" --jobs 8
 ```
 
 下载器优先使用 GitHub Release 直链，连接超时或 HTTP 错误时在直链和官方 API 间有限重试。API 路径核对版本、发布状态、附件来源和可用的摘要。所有路径检查发布校验文件、HTTPS 分段范围和合并后的完整摘要。校验冲突直接停止。单独使用下载器时，网络中断后在原目录重跑相同命令可续传。保留两倍归档大小的空间。目标主机离线安装不调用下载器。
@@ -440,10 +442,10 @@ python3 -I -B -u /opt/kit/k8s.py roundtrip \
   --expect-cluster-uid 11000000-0000-0000-0000-000000000000 \
   --expect-node-uid 22000000-0000-0000-0000-000000000000 \
   --host-fingerprint "$WORKER_FINGERPRINT" \
-  --split-release v1.8.1 --run-dir /opt/sealos-release/rebuild-01
+  --split-release v1.9.0 --run-dir /opt/sealos-release/rebuild-01
 ```
 
-1. 准备时先核对双机、旧 UID、主机指纹、工作负载和存储，再按[分包下载规则](#从-github-获取四个分包)取文件。也可将 `--split-release v1.8.1` 改为 `--offline-dir /opt/offline` 使用本地四个分包。入口在任务目录保留私有副本。移除前先检查 CLI、OCI、Chart、重置范围和两端离线依赖。
+1. 准备时先核对双机、旧 UID、主机指纹、工作负载和存储，再按[分包下载规则](#从-github-获取四个分包)取文件。也可将 `--split-release v1.9.0` 改为 `--offline-dir /opt/offline` 使用本地四个分包。入口在任务目录保留私有副本。移除前先检查 CLI、OCI、Chart、重置范围和两端离线依赖。
 2. 预演移除，通过后限制两机公网出口并复核身份。依次执行 `remove-worker --prepare-rejoin`、`reset --plan` 和 `reset`。这些操作及下载计入整个任务的耗时，发生在首装的 15 个阶段之前。
 3. 在同一进程内进入 `fresh --offline-dir`，全程使用已校验的分包。检测 Sealos 版本时用临时 HOME，保留空机检查。入口会验证限时 SSH 凭据、目标地址、机器身份和指纹，先确认新部署密钥可登录，再回收临时凭据和自动核实的旧部署授权，然后预演并重新加入 Worker。无需移动密钥。单独分步执行 `remove-worker --prepare-rejoin` 和 `reset` 后，运行 `fresh` 时省略 `--bootstrap-key` 即可使用有效凭据。新机仍需提供初始密钥。
 4. 入口核对新集群、节点 UID 和 CA 轮换，验证 K9s、集群组件、网络及内置 NFS 跨节点读写和回收，最后解除临时隔离。检查任务目录内的 `report.md`、`state.json`、`manifest.json` 和 `egress.log`。仅在总结果和全部阶段均为 PASS 时认定成功。失败后先核实任务日志、现存节点和授权状态，切勿直接重复删除命令。

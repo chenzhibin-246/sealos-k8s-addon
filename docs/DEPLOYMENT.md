@@ -1,10 +1,10 @@
 # sealos-k8s-addon  从零部署 Kubernetes
 
-**部署者手册 · 单机首装、双机建群与后续扩容**
+**v1.9.0 部署者手册 · 单机首装、双机建群与后续扩容**
 
-[GitHub 项目](https://github.com/chenzhibin-246/sealos-k8s-addon) · [单文件入口 d718b7ce](https://github.com/chenzhibin-246/sealos-k8s-addon/tree/d718b7ce75d0b46fce0b04e9106ef90550f0dc42) · [v1.8.1 分包](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.8.1)
+[GitHub 项目](https://github.com/chenzhibin-246/sealos-k8s-addon) · [v1.9.0 发布页](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) · [安装文件 SHA256 清单](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/SHA256SUMS) · [下载 PDF 手册](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos-k8s-addon-v1.9.0-deployment.pdf)
 
-示例使用可以替换的私网地址。文中的页码对应同版 PDF，也与本文的章节编号一致。首次执行请先读第一节，只选符合现状的操作。
+示例使用可以替换的私网地址。Markdown 和 PDF 共用相同章节编号，可按目录或 PDF 书签跳转。首次执行请先读第一节，只选符合现状的操作。
 
 - **起步**　[01 选择路线](#p01) · [02 登录云主机](#p02) · [03 主机与网络要求](#p03)
 - **准备安装包**　[04 下载脚本与四个分包](#p04) · [05 上传与校验](#p05)
@@ -25,8 +25,8 @@ sealos-k8s-addon 是一套离线部署工具。你只操作 `k8s.py`，它会调
 
 | 现状 | 用什么 | 执行命令 | 入口 |
 |---|---|---|---|
-| A · 一台新机 | 新版入口 + 四个分包 | `install` | [只装一台，之后再扩](#p06) |
-| B · 两台新机 | 新版入口 + 四个分包 | `fresh` | [一次装好两台机器](#p09) |
+| A · 一台新机 | v1.9.0 脚本和四个分包 | `install` | [只装一台，之后再扩](#p06) |
+| B · 两台新机 | v1.9.0 脚本和四个分包 | `fresh` | [一次装好两台机器](#p09) |
 | C · 已有集群 | 原安装工作目录 | `add-worker　add-master` | [加入 Worker 或 Master](#p14) |
 
 > A、B 先看 [登录](#p02)、[主机条件](#p03) 和 [下载与校验](#p04)，再选一种首装方案。已有集群直接走 C，不重复首装。
@@ -41,7 +41,7 @@ sealos-k8s-addon 是一套离线部署工具。你只操作 `k8s.py`，它会调
 
 ### 一套文件，选一种安装方式
 
-两条首装路线都用仓库提交 [d718b7ce](https://github.com/chenzhibin-246/sealos-k8s-addon/commit/d718b7ce75d0b46fce0b04e9106ef90550f0dc42) 的 `k8s.py` 和 [v1.8.1 的四个分包](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.8.1)。这批分包包含 Sealos `5.1.1` 和 Kubernetes `v1.33.6`。v1.8.1 发布页的旧脚本尚不支持单机 `install --offline-dir`，请按第 4 页下载新版入口。
+从 [v1.9.0 发布页](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) 下载同一套 `k8s.py`、四个分包及各自的 SHA256 校验文件。示例使用 Sealos `5.1.1` 和 Kubernetes `v1.33.6`。先在第 4 节取齐 10 个安装文件，再按第 5 节上传、校验。
 
 > **通过标准**　单机以后可以直接增加 Worker，无需清理或重装。扩容后集群 UID 不变，节点数增加，控制面仍只有一台。
 
@@ -81,7 +81,7 @@ chmod 600 "$KEY" &&
     -o HostKeyAlgorithms=ssh-ed25519 root@"$M_LOGIN"
 ```
 
-`-i` 指定个人登录私钥，`-o` 设置 SSH 选项。若云平台只允许普通账号，按授权登录后用 `sudo -i` 切换到 root。节点之间仍须符合下一页的 root 公钥条件。
+`-i` 指定个人登录私钥，`-o` 设置 SSH 选项。若云平台只允许普通账号，按授权登录后用 `sudo -i` 切换到 root。节点之间仍须符合下一节的 root 公钥条件。
 
 > **提示**　只有跳板机可达时，先在操作电脑配置可用的 SSH 主机别名。例如通过 `ssh -J jump root@192.168.7.10` 登录，上传用 `scp -J jump …`。跳板机的密钥需单独配置。公网入口、域名或跳板地址只用于登录。
 
@@ -146,13 +146,13 @@ ip -6 route show default
 
 | 点击下载 | 用途 | 同名校验文件 |
 | --- | --- | --- |
-| [k8s.py](https://raw.githubusercontent.com/chenzhibin-246/sealos-k8s-addon/d718b7ce75d0b46fce0b04e9106ef90550f0dc42/k8s.py) | 本版部署入口 | [.sha256](https://raw.githubusercontent.com/chenzhibin-246/sealos-k8s-addon/d718b7ce75d0b46fce0b04e9106ef90550f0dc42/k8s.py.sha256) |
-| [sealos_5.1.1_linux_amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/sealos_5.1.1_linux_amd64.tar.gz) | Sealos 二进制程序 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/sealos_5.1.1_linux_amd64.tar.gz.sha256) |
-| [kubernetes-v1.33.6.tar](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/kubernetes-v1.33.6.tar) | 原始 OCI 集群镜像 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/kubernetes-v1.33.6.tar.sha256) |
-| [k8s-addons-amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/k8s-addons-amd64.tar.gz) | Helm、四个插件和 K9s | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/k8s-addons-amd64.tar.gz.sha256) |
-| [linux-packages-amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/linux-packages-amd64.tar.gz) | DEB、RPM 和 NFS 验收工具 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.8.1/linux-packages-amd64.tar.gz.sha256) |
+| [k8s.py](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s.py) | 本版部署入口 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s.py.sha256) |
+| [sealos_5.1.1_linux_amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos_5.1.1_linux_amd64.tar.gz) | Sealos 二进制程序 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos_5.1.1_linux_amd64.tar.gz.sha256) |
+| [kubernetes-v1.33.6.tar](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/kubernetes-v1.33.6.tar) | 原始 OCI 集群镜像 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/kubernetes-v1.33.6.tar.sha256) |
+| [k8s-addons-amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s-addons-amd64.tar.gz) | Helm、四个插件和 K9s | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s-addons-amd64.tar.gz.sha256) |
+| [linux-packages-amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/linux-packages-amd64.tar.gz) | DEB、RPM 和 NFS 验收工具 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/linux-packages-amd64.tar.gz.sha256) |
 
-> **注意**　前两份文件取自仓库固定提交 [d718b7ce](https://github.com/chenzhibin-246/sealos-k8s-addon/tree/d718b7ce75d0b46fce0b04e9106ef90550f0dc42)。另外八份取自 [v1.8.1 Release](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.8.1) 的 Assets。不要下载该发布页旧版的 k8s.py 和 k8s.py.sha256，也不需要 Source code、旧版完整包或增量包。
+> **注意**　只取 [v1.9.0 发布页](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) 的 Assets 中上表所列 10 个文件。PDF 手册、手册校验文件和 [SHA256SUMS](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/SHA256SUMS) 可留在操作电脑上。Source code、旧版完整包和增量包都无需下载。
 
 ### 也可以在电脑终端一次下载
 
@@ -164,15 +164,10 @@ ip -6 route show default
   mkdir -m 700 "$HOME/sealos-media"
   cd "$HOME/sealos-media"
   P=chenzhibin-246/sealos-k8s-addon
-  REV=d718b7ce75d0b46fce0b04e9106ef90550f0dc42
-  RAW="https://raw.githubusercontent.com/$P/$REV"
-  URL="https://github.com/$P/releases/download/v1.8.1"
-  for f in k8s.py k8s.py.sha256
-  do
-    curl -fL --retry 3 -o "$f" "$RAW/$f"
-  done
-  for f in sealos_5.1.1_linux_amd64.tar.gz kubernetes-v1.33.6.tar \
-    k8s-addons-amd64.tar.gz linux-packages-amd64.tar.gz
+  URL="https://github.com/$P/releases/download/v1.9.0"
+  for f in k8s.py sealos_5.1.1_linux_amd64.tar.gz \
+    kubernetes-v1.33.6.tar k8s-addons-amd64.tar.gz \
+    linux-packages-amd64.tar.gz
   do
     curl -fL --retry 3 -o "$f" "$URL/$f"
     curl -fL --retry 3 -o "$f.sha256" "$URL/$f.sha256"
@@ -229,7 +224,7 @@ ENTRY="$D/k8s.py"
     sha256sum -c "$1.sha256"
   }
   verify_release_file k8s.py \
-    81f96e7a0bb57c71d9df1cdc3bf56493652b7d718dc43219aa8409d6ee52cb3d
+    5e7ab68a9472a21316666129fd30d9b7bc8b8187ba52e9eca18479d3584ffc00
   verify_release_file sealos_5.1.1_linux_amd64.tar.gz \
     8437466aa34bb54f6de70ca141a891a24f9e6b64fc8e40a85b177682bb312ff2
   verify_release_file kubernetes-v1.33.6.tar \
@@ -242,7 +237,7 @@ ENTRY="$D/k8s.py"
 )
 ```
 
-> **注意**　本页只用于第 4 页的固定组合。遇到 FAILED、校验文件不符或缺失时停下。不要对损坏的文件重新计算摘要。旧 Release 的汇总清单包含旧入口，不能拿它校验这里的新脚本。
+> **注意**　本节只用于第 4 节的固定组合。遇到 FAILED、校验文件不符或缺失时停下。不要对损坏的文件重新计算摘要。如另外下载了本版 SHA256SUMS，可在安装文件目录运行 `sha256sum -c SHA256SUMS` 一次核对这五项。PDF 用它自己的 .sha256 单独校验。
 
 > **导航**　选一条继续　[A　只有一台 Master](#p06)　　[B　Master 和 Worker 一起装](#p09)　·　[排错](#p24)
 
@@ -250,7 +245,7 @@ ENTRY="$D/k8s.py"
 
 ## 06　A　单机首装 · 先检查这一台空机和离线包
 
-按第 2～5 页登录、取包并校验。现在只需要一台 Ubuntu 22.04 x86_64。单机不用填写 Worker 地址、登录私钥或指纹。若 Master 已经是本项目部署的集群，请直接去 [加入新节点](#p14)。
+按第 2～5 节登录、取包并校验。现在只需要一台 Ubuntu 22.04 x86_64。单机不用填写 Worker 地址、登录私钥或指纹。若 Master 已经是本项目部署的集群，请直接去 [加入新节点](#p14)。
 
 ### A1　确认使用新版入口
 
@@ -295,7 +290,7 @@ python3 -I -B -u "$ENTRY" install --master-ip "$MASTER" \
 
 ## 07　A　单机首装 · 用四个分包一键安装 Master
 
-在同一 Master 的 root Bash 窗口执行。已核对第 5 页摘要、第 6 页预检结果和本机 IP 后再继续。正式命令本身带预检，可以独立运行。
+在同一 Master 的 root Bash 窗口执行。已核对第 5 节摘要、第 6 节预检结果和本机 IP 后再继续。正式命令本身带预检，可以独立运行。
 
 ### A3　执行一次正式安装
 
@@ -320,7 +315,7 @@ python3 -I -B -u "$ENTRY" install --master-ip "$MASTER" \
 | --- | --- |
 | `install` | 建立可扩容的单控制面，初始没有 Worker。Sealos 使用 `--masters`，未启用限制扩容的 `--single`。 |
 | `--master-ip` | 必填，取该 Master 的内网地址。本机须允许经该 IP 用 root 公钥 SSH 自连。 |
-| `--offline-dir` | 指向第 5 页放原始四包及同名校验文件的目录。只读本地文件，缺包会停止。不能填单个 tar。 |
+| `--offline-dir` | 指向第 5 节放原始四包及同名校验文件的目录。只读本地文件，缺包会停止。不能填单个 tar。 |
 | `--run-dir` | 可选，全新的绝对路径，不能在输入目录内，禁止软链接，父目录只允许 root 写。省略时在 /opt/sealos-release 下随机创建并打印。 |
 | 去掉 `--check-only` | 正式安装。脚本再次检查空机和安装包。失败时不继续后续安装步骤。 |
 | `--isolate` | 正式分包安装默认会临时限制公网主动出口，不必写。安装和验收期间保留内网及管理连接应答，收尾后移除本次隔离。 |
@@ -382,7 +377,7 @@ test -f "$RUN/sealos-kit/official.lock" &&
 
 ## 09　B　双机首装 · 让 Master 能首次登录 Worker
 
-先完成第 2～5 页。本页为新 Worker 准备一次初始授权。已有 root 专用初始私钥且确定能登录目标时，可跳至下一页，把 BOOT 改为它的绝对路径。个人云主机私钥不用上传。
+先完成第 2～5 节。本节为新 Worker 准备一次初始授权。已有 root 专用初始私钥且确定能登录目标时，可跳至下一节，把 BOOT 改为它的绝对路径。个人云主机私钥不用上传。
 
 ### B1　在 Master 新建临时密钥
 
@@ -455,7 +450,7 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 read -r -p 'Worker 主机的 SHA256 指纹 > ' FP
 ```
 
-> **注意**　`FP` 验证登录的是哪台机器。`BOOT` 证明来访者有权限。不能用第 9 页生成的临时公钥指纹、云密钥指纹或压缩包摘要替代主机指纹。
+> **注意**　`FP` 验证登录的是哪台机器。`BOOT` 证明来访者有权限。不能用第 9 节生成的临时公钥指纹、云密钥指纹或压缩包摘要替代主机指纹。
 
 ### B4　在 Master 设置现场值
 
@@ -578,7 +573,7 @@ kubectl get pods -A
 
 ## 13　B　双机首装 · 留好维护入口，撤销初始授权
 
-先核对 15 项结果，再检查 Master 的正式部署密钥已经可以登录。第 9 页使用现成密钥的部署者只执行 B8，原有密钥按照所属单位的管理规则处理。
+先核对 15 项结果，再检查 Master 的正式部署密钥已经可以登录。第 9 节使用现成密钥的部署者只执行 B8，原有密钥按照所属单位的管理规则处理。
 
 ### B8　记录以后用哪个目录
 
@@ -601,7 +596,7 @@ test -f "$RUN/sealos-kit/official.lock" && test -f "$APP" &&
 
 ### B9　只收回本手册创建的临时授权
 
-确认 B8 成功、两端原有云登录可用，在 Worker 原窗口执行。只匹配第 9 页的完整授权行。缺变量、有重复或内容变化就停止，先核对公钥。
+确认 B8 成功、两端原有云登录可用，在 Worker 原窗口执行。只匹配第 9 节的完整授权行。缺变量、有重复或内容变化就停止，先核对公钥。
 
 **Worker · 仅处理本次新建的 sealos-first 授权**
 
@@ -683,7 +678,7 @@ kubectl get nodes -o name | wc -l
 
 ## 15　C　保留集群加节点 · 给新 Worker 授权并先做预演
 
-推荐先建立正式部署密钥信任，再执行预演。已经建立信任的机器可以跳到 C5。只有初始私钥、希望脚本自动建立信任时，改用下一页的备选方式。
+推荐先建立正式部署密钥信任，再执行预演。已经建立信任的机器可以跳到 C5。只有初始私钥、希望脚本自动建立信任时，改用下一节的备选方式。
 
 ### C4　从原 Master 复制部署公钥，核对后授权
 
@@ -758,7 +753,8 @@ python3 -I -B -u "$APP" add-worker --master-ip "$MASTER" \
 ```bash
 EXP=/opt/sealos-release/expand-$(date +%Y%m%d-%H%M%S)
 read -r -p 'C2 确认要保留的 kube-system UID > ' KEEP &&
-test -n "$KEEP" && python3 -I -B -u "$APP" add-worker --master-ip "$MASTER" \
+test -n "$KEEP" &&
+python3 -I -B -u "$APP" add-worker --master-ip "$MASTER" \
   --ips "$WORKER" --expect-cluster-uid "$KEEP" \
   --isolate --test-nfs --run-dir "$EXP" </dev/null
 ```
@@ -770,7 +766,12 @@ test -n "$KEEP" && python3 -I -B -u "$APP" add-worker --master-ip "$MASTER" \
 ```bash
 cat "$EXP/report.md"
 (cd "$EXP" && sha256sum -c report.tar.gz.sha256 &&
-  python3 -I -c 'import json,sys; a,b,c=[json.load(open(f))["proof"] for f in ("before.json","after.json","final.json")]; sys.exit(0 if len(a)==10 and a==b==c else 1)' &&
+  python3 -I -c '
+import json, sys
+files = ("before.json", "after.json", "final.json")
+a, b, c = [json.load(open(f))["proof"] for f in files]
+sys.exit(0 if len(a) == 10 and a == b == c else 1)
+' &&
   echo '扩容前后 10 项身份一致')
 cat "$EXP/nfs.json"
 ```
@@ -796,7 +797,7 @@ python3 -I -B -u "$APP" verify --master-ip "$MASTER" --smoke --k9s-ui
 
 > **通过标准**　集群 UID 应和 C2 完全相同，节点数增加 1，旧 Master 仍为 Ready，新 IP 的 ROLE 为 worker、状态为 Ready。确认最后的多节点验收成功。`--smoke` 会创建并回收临时测试资源。
 
-> **注意**　若只加入了一部分，或留下 `add.pending.json`，不要直接重跑 add-worker。先核对实际成员，按 [扩容恢复](#p25) 处理。若已成功，本页到此结束。
+> **注意**　若只加入了一部分，或留下 `add.pending.json`，不要直接重跑 add-worker。先核对实际成员，按 [扩容恢复](#p25) 处理。若已成功，本节到此结束。
 
 ### 备选　只有新机初始私钥时
 
@@ -873,7 +874,7 @@ python3 -I -B -u "$APP" verify --master-ip "$MASTER" --smoke
 
 ## 18　按需操作 · 验收插件，打开 K9s 和检查 NFS
 
-单机和集群都能用这一页。重新登录时先按 [C1](#p14) 选原来使用的 APP，指定 MASTER。日常验收不必重装，也不需要为了检查再跑一次 fresh。
+单机和集群都能用这一节。重新登录时先按 [C1](#p14) 选原来使用的 APP，指定 MASTER。日常验收不必重装，也不需要为了检查再跑一次 fresh。
 
 ### 看现状
 
@@ -888,7 +889,7 @@ helm list -A
 kubectl top nodes
 ```
 
-| 检查对象 | 本手册两套默认制品应出现什么 |
+| 检查对象 | 使用 v1.9.0 默认分包的预期结果 |
 | --- | --- |
 | 控制面和节点 | Kubernetes v1.33.6。verify 查 API、etcd、Ready、kubelet 服务端证书和系统组件，节点数应与实际相符。 |
 | Helm v3.21.0 | 四个 Release 为 deployed。Cilium 1.19.4 处理 Pod 网络，ingress-nginx Chart 4.15.1 处理入站流量。 |
@@ -943,7 +944,7 @@ python3 -I -B -u "$APP" verify --master-ip "$MASTER" \
 
 ## 19　按需操作 · 让脚本联网取包，再离线首装
 
-这是路线 B 的备料替代步骤。只要 Master 或 Worker 有一台能联网，就可以先准备第 4 页的新入口。两台都不通公网时用 [本地下载方案](#p04)。
+这是路线 B 的备料替代步骤。只要 Master 或 Worker 有一台能联网，就可以先准备第 4 节的脚本。两台都不通公网时用 [本地下载方案](#p04)。
 
 ### 1　只上传入口和对应校验文件
 
@@ -961,7 +962,7 @@ cd "$HOME/sealos-media" &&
 
 ```bash
 cd /opt/offline &&
-SUM=81f96e7a0bb57c71d9df1cdc3bf56493652b7d718dc43219aa8409d6ee52cb3d &&
+SUM=5e7ab68a9472a21316666129fd30d9b7bc8b8187ba52e9eca18479d3584ffc00 &&
 printf '%s  k8s.py\n' "$SUM" | sha256sum -c - &&
 sha256sum -c k8s.py.sha256
 ```
@@ -978,7 +979,7 @@ echo "$PRE"
 python3 -I -B -u "$ENTRY" fresh --check-only \
   --master-ip "$MASTER" --worker-ip "$WORKER" \
   --bootstrap-key "$BOOT" --host-fingerprint "$FP" \
-  --split-release v1.8.1 --jobs 8 --run-dir "$PRE" &&
+  --split-release v1.9.0 --jobs 8 --run-dir "$PRE" &&
   D="$PRE/media" &&
   sed -n '3p' "$PRE/report.md" &&
   grep -c '| PASS | 0 |' "$PRE/report.md"
@@ -992,7 +993,7 @@ python3 -I -B -u "$ENTRY" fresh --check-only \
 
 ```bash
 SHA=52930e620e6f2e4ef3abc23b790798a9e79b696fe67e6f190797cdf2ed0306eb
-python3 -I -B -u /opt/offline/k8s.py download --version v1.8.1 \
+python3 -I -B -u /opt/offline/k8s.py download --version v1.9.0 \
   --asset k8s-addons-amd64.tar.gz --sha256 "$SHA" --jobs 8
 ```
 
@@ -1012,7 +1013,7 @@ python3 -I -B -u /opt/offline/k8s.py download --version v1.8.1 \
 | Kubernetes 镜像 | 从官方来源取得有版本标签的 labring/kubernetes:vX.Y.Z 单镜像 OCI tar。脚本筛选 1.32 至 1.35 的稳定版、linux/amd64、containerd、v1beta1 和 sealos.hub:5000。1.35 要求所有目标节点启用 cgroup v2。 |
 | 配套组件与依赖 | 仍使用 `k8s-addons-amd64.tar.gz` 和 `linux-packages-amd64.tar.gz`，保留两个同名校验文件。内层文件会逐项核对。不能混入另一版本的同类包。 |
 
-在可信的联网 Linux 备料机上，如果只有镜像引用，已安装且核实 Sealos 后，可依照项目的 [官方包说明](https://github.com/chenzhibin-246/sealos-k8s-addon/blob/v1.8.1/README.md#使用官方包自选版本) 导出。先核实来源，再记录自己导出文件的摘要。
+在可信的联网 Linux 备料机上，如果只有镜像引用，已安装且核实 Sealos 后，可依照项目的 [官方包说明](https://github.com/chenzhibin-246/sealos-k8s-addon/blob/v1.9.0/README.md#使用官方包自选版本) 导出。先核实来源，再记录自己导出文件的摘要。
 
 **联网备料机 · 把变量换成已核实的镜像引用，只在新目录导出**
 
@@ -1090,7 +1091,7 @@ kubectl get nodes -o wide
 python3 -I -B -u "$APP" verify --master-ip "$MASTER"
 ```
 
-> **通过标准**　看到“Worker 已移除，剩余节点验收通过”，列表无目标、剩余节点 Ready、验收通过。只移除到此结束。若继续卸载整个集群，必须确认只剩一个 Master 才进入下一页。
+> **通过标准**　看到“Worker 已移除，剩余节点验收通过”，列表无目标、剩余节点 Ready、验收通过。只移除到此结束。若继续卸载整个集群，必须确认只剩一个 Master 才进入下一节。
 
 ### 两个容易混淆的选项
 
@@ -1104,9 +1105,9 @@ python3 -I -B -u "$APP" verify --master-ip "$MASTER"
 
 ## 22　维护与恢复 · 仅剩一台 Master 时卸载或重装
 
-适用于本项目部署的受支持原始 Kubernetes 镜像和 Ubuntu 22.04 专用 Master。若仍有 Worker，先评估 [逐台移除](#p21)。要保持现有集群并新增节点，请离开本页，直接到 [路线 C](#p14)。
+适用于本项目部署的受支持原始 Kubernetes 镜像和 Ubuntu 22.04 专用 Master。若仍有 Worker，先评估 [逐台移除](#p21)。要保持现有集群并新增节点，请离开本节，直接到 [路线 C](#p14)。
 
-> **注意**　此页两项操作都会删除旧集群、工作负载、证书和 etcd 数据。先停写，备份应用配置、etcd 和卷数据到集群外并验证恢复。不要在线上集群试命令。旧 kubeconfig 在重装后失效。
+> **注意**　本节两项操作都会删除旧集群、工作负载、证书和 etcd 数据。先停写，备份应用配置、etcd 和卷数据到集群外并验证恢复。不要在线上集群试命令。旧 kubeconfig 在重装后失效。
 
 ### 1　确认范围并预演
 
@@ -1143,7 +1144,8 @@ read -r -p '确认删除的 kube-system UID > ' CUID &&
 test -n "$CUID" && python3 -I -B -u "$ENTRY" reset \
   --master-ip "$MASTER" --offline-dir "$D" --expect-cluster-uid "$CUID" \
   --run-dir "$RESET" </dev/null &&
-  cat "$RESET/report.md" && (cd "$RESET" && sha256sum -c report.tar.gz.sha256)
+  cat "$RESET/report.md" &&
+  (cd "$RESET" && sha256sum -c report.tar.gz.sha256)
 ```
 
 预演 5 项，正式清理 6 项。成功后保留四分包和报告，脚本回收临时组装目录。此路线到此结束。要重新首装可按 [A1](#p06) 开始，不能再执行下方删除命令。
@@ -1196,7 +1198,7 @@ test -n "$CUID" && python3 -I -B -u "$APP" reinstall \
 
 ## 23　维护与恢复 · 仅在专用测试集群重建双节点
 
-本页针对使用 v1.8.1 原始四包的专用双节点集群。只用于已确认可销毁的测试环境。已有一个 Master 想增加 Worker 请走 C。重建会丢失旧集群、etcd 和旧部署密钥，无法靠脚本自动回滚。
+本节针对使用 v1.9.0 四个原始分包的专用双节点集群。只用于已确认可销毁的测试环境。已有一个 Master 想增加 Worker 请走 C。重建会丢失旧集群、etcd 和旧部署密钥，无法靠脚本自动回滚。
 
 ### 1　核对当前状态和两个 UID
 
@@ -1280,7 +1282,7 @@ python3 -I -B -u "$APP" roundtrip \
   --host-fingerprint "$FP" --offline-dir "$D" --isolate --run-dir "$RUN"
 ```
 
-先核验分包、主机和依赖，移除 Worker、重置 Master，再进入 15 阶段首装。脚本负责凭据衔接。联网备料时用 `--split-release v1.8.1` 替换 `--offline-dir "$D"` 并去掉本地目录的 test 条件。不要先手动移除。
+先核验分包、主机和依赖，移除 Worker、重置 Master，再进入 15 阶段首装。脚本负责凭据衔接。联网备料时用 `--split-release v1.9.0` 替换 `--offline-dir "$D"` 并去掉本地目录的 test 条件。不要先手动移除。
 
 > **通过标准**　按 B7 查本次新报告。应有 15 项 PASS，两机均 Ready，“重建复核”显示集群 UID、节点 UID 和 CA 已更新。换用本次 RUN 的维护入口。不要重放旧删除命令。
 
@@ -1306,12 +1308,12 @@ tail -n 25 "$PRE/hosts.log"
 
 | 现象或关键词 | 检查和处理方法 |
 | --- | --- |
-| unrecognized arguments | 若 install 不认 --offline-dir，请换 [第 4 页新脚本](#p04) 和匹配的校验文件，重新校验。 |
+| unrecognized arguments | 若 install 不认 --offline-dir，请换 [第 4 节新脚本](#p04) 和匹配的校验文件，重新校验。 |
 | 找不到文件、变量为空 | `printf '%s\n' "$APP" "$ENTRY" "$D" "$PRE" "$RUN"`。换窗口后变量会丢失。A 回 A1，B 回 B4，已有集群按 C1 恢复。不要自动选最新目录。 |
 | Permission denied 或指纹不符 | 先辨认是电脑登录、Master 自连还是访问新 Worker。查 TCP 22、root 公钥策略、私钥权限及授权时限。通过控制台核对主机密钥，不要跳过校验或盲删 known_hosts。 |
 | 没有 authorized_keys 或未追加 | 在新机确认原 root 登录方式。若文件不存在，请管理员先配置批准的登录公钥，目录权限 700、文件 600、root 持有。已有同名备注先核对对应公钥，不要覆盖文件。 |
 | 校验失败、多个候选 | 确认下载的是发布附件，文件名无 .txt、(1) 或解压目录。取回同版 .sha256，保持每类一个包。混放时整理至新目录或手工指定四个归档。 |
-| 磁盘、Swap、内核或端口 | 按第 3 页核对。用 `ss -lntup` 定位占用，由服务负责人处理。先扩容磁盘，再根据系统策略关闭 Swap、补工具和内核模块。空机仅 IPv4 转发为 WARN 时脚本可在安装时启用。 |
+| 磁盘、Swap、内核或端口 | 按第 3 节核对。用 `ss -lntup` 定位占用，由服务负责人处理。先扩容磁盘，再根据系统策略关闭 Swap、补工具和内核模块。空机仅 IPv4 转发为 WARN 时脚本可在安装时启用。 |
 | 已有集群、容器或 .sealos | 查原机器用途，已有 Master 应走 C。身份不清先停下，不能删除真实集群目录。 |
 
 ### Rocky 提示 NOKEY 350d275d
@@ -1441,7 +1443,7 @@ python3 -I -B -u <入口路径> <子命令> --参数名 <值> [可选开关]
 | `--bootstrap-key` | 新机必填 | 如 `/root/.ssh/sealos-first`。Master 上的初始私钥绝对路径，属主 root、权限 600 或 400，不是 .pub。fresh 仅在已有有效的重加凭据时可省。扩容时见下方说明。 |
 | `--host-fingerprint` | 目标身份 | 填 Worker 控制台核实的 `SHA256:…` 完整值，冒号后 43 个字符。fresh 和分包 roundtrip 必填。add-worker 或 add-master 首次认证时与 --bootstrap-key 成对使用，限单台且不能同时预演。 |
 | `--check-only` | 首装预检 | 单机 install --offline-dir 只预检 6 项。双机 fresh 不带包查 3 项，带包查 6 项。正式安装去掉此项。 |
-| `--before-reset` | check 可选 | v1.8.1 配合 --worker-ip 检查现有双机、附加清理清单和依赖预演。不会删除集群。v1.7.0 不支持。 |
+| `--before-reset` | check 可选 | 配合 --worker-ip 检查现有双机、附加清理清单和依赖预演。不会删除集群。v1.7.0 不支持。 |
 | `--isolate` | 网络开关 | 正式分包 install、fresh 和分包 roundtrip 默认隔离公网。旧完整包 roundtrip 要明确加此项。add-worker、add-master 加此项隔离原首台 Master 和新增节点并写报告。只预演时不启用。 |
 | `--run-dir` | 可选 | 分包 install、check、reset 及 fresh、roundtrip、扩容和 verify --test-nfs 支持。须为新的绝对路径，禁用软链接。默认 `/opt/sealos-release/run-随机值`。在介质和维护目录之外创建。扩容指定此项会同时启用隔离。 |
 | `--single-then-expand` | 专用双机测试 | 与 roundtrip 和本地 --offline-dir 同用，先重置旧集群，再建单机和扩容验收。必须提供原集群 UID、原 Worker UID 和主机指纹。预演加 --plan。 |
@@ -1508,12 +1510,12 @@ python3 -I -B -u <入口路径> <子命令> --参数名 <值> [可选开关]
 
 | 选项 | 何时用 | 填什么、会做什么 |
 | --- | --- | --- |
-| `--split-release` | 分包来源 | 在 fresh 或 roundtrip 填 `v1.8.1`。自动获取四个归档及其校验文件。只使用当前已验证的入口，不替换脚本。 |
+| `--split-release` | 分包来源 | 在 fresh 或 roundtrip 填 `v1.9.0`。自动获取四个归档及其校验文件。只使用当前已验证的入口，不替换脚本。 |
 | `--source-on-worker` | 可选开关 | 和 --split-release 同用时指定 Worker 联网并回传，默认优先探测 Master。旧完整包 fresh 也可从 Worker 的绝对路径取包。目录模式不可用。 |
-| `--release-checksums` | 按版本 | 仅 --split-release。入口已内置 v1.8.0 与 v1.8.1 分包摘要，其他标签要传可信本地 SHA256SUMS 绝对路径。四个归档各一行，小写摘要、两个空格、原文件名。 |
+| `--release-checksums` | 按版本 | 仅 --split-release。入口已内置 v1.8.0、v1.8.1 和 v1.9.0 的分包摘要，其他标签要传可信本地 SHA256SUMS 绝对路径。四个归档各一行，小写摘要、两个空格、原文件名。 |
 | `--jobs` | 下载可选 | `--jobs 8` 表示下载并发数 8，默认 8，范围 1 至 64。用于 download 或需要下载的 fresh、roundtrip，不控制加入节点数。 |
-| `--version` | 指定发布 | download 必填，如 `v1.8.1`。在 fresh、roundtrip 中只指有完整包的旧发布版，要和 --sha256 搭配，不是切换 K8s 版本。 |
-| `--asset` | 单附件 | download 指定发布页上的原始文件名，如 `k8s-addons-amd64.tar.gz`。v1.8.1 分包要用该选项，同时提供目标摘要。 |
+| `--version` | 指定发布 | download 必填，如 `v1.9.0`。在 fresh、roundtrip 中只指有完整包的旧发布版，要和 --sha256 搭配，不是切换 K8s 版本。 |
+| `--asset` | 单附件 | download 指定发布页上的原始文件名，如 `k8s-addons-amd64.tar.gz`。v1.9.0 分包要用该选项，同时提供目标摘要。 |
 | `--overlay` | 旧增量包 | 仅 download。有旧版增量包的发布才用，与 --asset 互斥。两个都省略时尝试下载旧完整包。 |
 | `--archive` | 旧完整包 | fresh 或 roundtrip 读本地 `sealos-kit-amd64.tar`，需同名 .sha256 和配套入口。不会自动联网。不接受组件包、增量包或单个集群镜像。 |
 | `--sha256` | 可信摘要 | download 的目标附件及旧版完整包路线必填。值为 64 位小写十六进制字符串，不传路径，不用于 --offline-dir 或 --split-release。 |
@@ -1523,7 +1525,7 @@ python3 -I -B -u <入口路径> <子命令> --参数名 <值> [可选开关]
 
 ### 旧版兼容　已有完整包的单机安装
 
-只有已持有同版完整包并已独立核验的部署者才用这个例子。请使用包内原始入口，先进入校验后解压出的完整目录。新的四分包路线直接按 [第 6 页](#p06) 执行。
+只有已持有同版完整包并已独立核验的部署者才用这个例子。请使用包内原始入口，先进入校验后解压出的完整目录。新的四分包路线直接按 [第 6 节](#p06) 执行。
 
 **Master · 旧版兼容示例，路径换成已有完整工作目录**
 
@@ -1557,7 +1559,7 @@ cd /opt/sealos-kit &&
 | `--dry-run` | 预演别名 | 仅 remove-worker、reset、reinstall 与 --plan 等价。扩容和 roundtrip 不接收此别名。 |
 | `--expect-node-uid` | 删除必填 | remove-worker 正式移除及 roundtrip 传旧 Worker 的 Node UID，如 `"$WUID"`，从预演或已入群检查手填。重新加入后会变。 |
 | `--expect-cluster-uid` | 身份保护 | reset、reinstall 正式删除和 roundtrip 填旧 kube-system 命名空间的 UID，如 `"$CUID"`。已有清理记录须保留原始 UID。扩容可填要保持的当前 UID，防止加错集群。 |
-| `--prepare-rejoin` | 移除可选 | 限 remove-worker，在将更换部署密钥时准备限来源的两小时授权。普通永久移除不加。v1.8.1 分包重建自动处理。 |
+| `--prepare-rejoin` | 移除可选 | 限 remove-worker，在将更换部署密钥时准备限来源的两小时授权。普通永久移除不加。v1.9.0 分包重建自动处理。 |
 | `--retire-key` | 可重复核对 | 仅和 --prepare-rejoin 合用。每次指定一个必须匹配的历史部署指纹。仍会自动识别同一 Master 的全部标准部署授权。不要填写主机或云登录密钥指纹。 |
 | `--cancel` | 仅故障恢复 | 仅 remove-worker，已留未完成记录、删除尚未开始且成员与负载未变时，带原地址和原 Node UID 尝试撤销封锁。不能恢复已删节点。 |
 | `--allow-storage-loss` | 高危开关 | 仅 reset、reinstall。默认有 PV/PVC 就拒绝。加上它允许带卷清理，可能丢失数据。本手册不启用。此参数不能跳过挂载或身份检查。 |
@@ -1630,8 +1632,8 @@ python3 -I -B "$APP" verify --help
 
 ### 根据哪些版本编写
 
-- [项目首页](https://github.com/chenzhibin-246/sealos-k8s-addon)　·　[新版入口与校验文件](https://github.com/chenzhibin-246/sealos-k8s-addon/tree/d718b7ce75d0b46fce0b04e9106ef90550f0dc42)　·　[单机和双机实现](https://github.com/chenzhibin-246/sealos-k8s-addon/blob/d718b7ce75d0b46fce0b04e9106ef90550f0dc42/scripts/fresh.py)
-- [v1.8.1 四个分包](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.8.1)　·　[四包摘要与旧脚本记录](https://github.com/chenzhibin-246/sealos-k8s-addon/tree/v1.8.1/releases/v1.8.1)　·　[历史完整包说明](https://github.com/chenzhibin-246/sealos-k8s-addon/blob/v1.7.0/README.md#单台新主机安装)
+- [项目首页](https://github.com/chenzhibin-246/sealos-k8s-addon)　·　[新版入口与校验文件](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0)　·　[单机和双机实现](https://github.com/chenzhibin-246/sealos-k8s-addon/blob/v1.9.0/scripts/fresh.py)
+- [v1.9.0 四个分包](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0)　·　[本版安装清单与校验文件](https://github.com/chenzhibin-246/sealos-k8s-addon/tree/v1.9.0/releases/v1.9.0)　·　[历史完整包说明](https://github.com/chenzhibin-246/sealos-k8s-addon/blob/v1.7.0/README.md#单台新主机安装)
 - [OpenSSH 授权文件格式](https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE_FORMAT)　·　[Rocky 密钥](https://rockylinux.org/resources/gpg-key-info)　·　[Python 命令行参数](https://docs.python.org/3/using/cmdline.html)
 
 > **导航**　[重新选择部署路线](#p01)　·　[返回命令索引](#p26)

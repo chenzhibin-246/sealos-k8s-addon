@@ -111,7 +111,7 @@ class SplitRebuild(unittest.TestCase):
 
     def test_release_catalog_in_entry_contains_archives_only(self):
         files = runpy.run_path(str(ROOT / "k8s.py"))["FILES"]
-        for tag in ("v1.8.0", "v1.8.1"):
+        for tag in ("v1.8.0", "v1.8.1", "v1.9.0"):
             with self.subTest(tag=tag):
                 published = media.pins(tag, ROOT / "releases" / tag / "SHA256SUMS")
                 self.assertEqual(len(published), 4)
@@ -120,6 +120,12 @@ class SplitRebuild(unittest.TestCase):
                     self.assertEqual(media.pins(tag), published)
                     args = rt.arguments(COMMON + OLD + ["--split-release", tag])
                     self.assertTrue(args.separate and args.isolate)
+                    inputs = COMMON + ["--split-release", tag, "--bootstrap-key", "/root/key"]
+                    preflight = fresh.arguments(inputs + ["--check-only"])
+                    self.assertEqual(preflight.split_release, tag)
+                    self.assertTrue(preflight.check_only)
+                    self.assertFalse(preflight.isolate)
+                    self.assertTrue(fresh.arguments(inputs).isolate)
 
     def test_worker_transfer_over_real_pipes(self):
         src, dst = self.root / "worker", self.root / "master"
