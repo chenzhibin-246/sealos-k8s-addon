@@ -6,7 +6,9 @@
 
 ```bash
 python3 -B scripts/singlefile.py -o k8s.py.new &&
-  mv k8s.py.new k8s.py
+  mv k8s.py.new k8s.py &&
+  sha256sum k8s.py > k8s.py.sha256 &&
+  sha256sum -c k8s.py.sha256
 python3 -B -m unittest discover -s tests -v
 ```
 
@@ -81,6 +83,15 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 - 新节点 kubelet 在首次启动前等待本次离线镜像全部核验通过，避免系统 Pod 早于本地导入触发公网拉取。临时 systemd 配置将单次启动超时设为 180 秒，收尾时验证原文后撤销，不改已有节点。持续检查 API 时对短暂的 readyz 抖动限时等待。lvscare 静态 Pod 可能沿用旧日志序号，诊断时请比较运行起始时间和计数变化，保留历史日志。
 
 ## 开发和测试
+
+### 单机分包首装与扩容回归
+
+仓库根目录的 `k8s.py.sha256` 只校验同目录的当前入口。历史发布清单保留当时的入口摘要，不随仓库入口的变化改写。交付说明见 [部署手册](docs/DEPLOYMENT.md#p04)。
+
+- `cluster.cli` 在获取集群操作锁之前分派带 `--offline-dir` 的 `install` 和 `check`。外层任务复用 `roundtrip.launch` 的任务锁和报告机制。工作目录内的入口执行普通 `check`、`install`、`verify --k9s-ui`，不再传入 `--offline-dir`，避免递归和锁重入。
+- `fresh.Installer` 共用介质装配、版本和 Chart 检查、首台控制面安装与身份复核。`SingleMaster` 不请求 Worker 凭据，不下载、不走删除路径。预检用临时目录，正式安装保留 `sealos-kit/official.lock`、入口、两套系统依赖和镜像。入口只从内嵌资源组装，输入目录中的其他 Python 文件不参与执行。
+- 运行 `python3 -B -m unittest discover -s tests -p test_single_master.py -v`。测试使用小型模拟归档和主机替身，覆盖单机 6 阶段预检与 8 阶段首装、错误归档、身份漂移、回收隔离、K9s 验收以及扩容传输文件选择。再运行完整套件检查双机 15 阶段和旧版完整包路径。
+- 实机回归时，从空白 Ubuntu 22.04 x86_64 Master 及已校验的四个分包开始。按[单机首装](docs/DEPLOYMENT.md#p06)核对总结果、6/6 网络请求、K9s 节点和 Pod、工作目录及临时网络规则恢复。再按[扩容步骤](docs/DEPLOYMENT.md#p14)预演并增加 Rocky Worker、两台 Ubuntu Master。检查加入前后 `kube-system` UID 和原 Master Node UID 未变、新增角色、etcd 投票成员及端点、节点 Ready 与网络测试。此回归不需要重建原集群。
 
 ### 分包下载与重建回归
 
