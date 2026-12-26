@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 import errno
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -504,6 +505,50 @@ DNS_OVERRIDE = ('Environment="KUBELET_CONFIG_ARGS=--config=/var/lib/kubelet/conf
                 '--resolv-conf=/etc/resolv.conf"\n')
 
 
+def join_hostname(who, enable, hosts=Path("/etc/hosts")):
+    """Go/kubeadm can bypass NSS myhostname. Use only this join's exact local row."""
+    require(re.fullmatch(r"/var/tmp/sealos-join\.[a-zA-Z0-9]{10}", str(KIT)),
+            "名称解析临时记录必须与当前扩容任务绑定")
+    ip, name = ipv4(who["ip"]), who["name"]
+    require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name), "异常本机主机名")
+    require(hosts.resolve() == hosts and hosts.is_file() and hosts.stat().st_uid == os.geteuid()
+            and hosts.stat().st_nlink == 1 and not hosts.stat().st_mode & 0o022, "本机 hosts 路径或权限异常")
+    marker = "# " + KIT.name
+    row = f"{ip} {name} {marker}\n"
+    with hosts.open("rb") as src:
+        fcntl.flock(src, fcntl.LOCK_EX)
+        original = src.read()
+        lines = original.decode().splitlines(keepends=True)
+        if enable:
+            require(not any("# sealos-join." in line for line in lines),
+                    "存在上次扩容的临时主机名记录，请先核查")
+            if any(name in line.partition("#")[0].lower().split()[1:] for line in lines):
+                return  # Do not shadow an operator-managed name.
+            require(not original or original.endswith(b"\n"), "请先在 /etc/hosts 末行补换行")
+            updated = original + row.encode()
+        else:
+            if not any(marker in line for line in lines):
+                return
+            require(lines.count(row) == 1 and sum(marker in line for line in lines) == 1,
+                    "本次临时主机名记录已变化，拒绝覆盖")
+            updated = "".join(line for line in lines if line != row).encode()
+        with tempfile.NamedTemporaryFile(dir=hosts.parent, delete=False) as dst:
+            tmp = Path(dst.name)
+        try:
+            tmp.write_bytes(updated)
+            os.chown(tmp, hosts.stat().st_uid, hosts.stat().st_gid)
+            shutil.copystat(hosts, tmp)
+            if "security.selinux" in os.listxattr(hosts):
+                require(os.getxattr(hosts, "security.selinux") == os.getxattr(tmp, "security.selinux"),
+                        "拒绝修改 hosts SELinux 标签")
+            require(os.path.samestat(os.fstat(src.fileno()), hosts.stat()) and hosts.read_bytes() == original,
+                    "hosts 在扩容期间发生并发修改")
+            os.replace(tmp, hosts)
+        finally:
+            tmp.unlink(missing_ok=True)
+    print("已暂存离线主机名" if enable else "已回收离线主机名", ip, name, flush=True)
+
+
 def join_override(stage, local_dns):
     require(re.fullmatch(r"/var/tmp/sealos-join\.[a-zA-Z0-9]{10}", str(stage)),
             "kubelet 等待路径必须属于本次扩容")
@@ -644,7 +689,7 @@ def fresh_identity(ip):
 
 def remote_main():
     parser = argparse.ArgumentParser(description="内部节点操作，由首个 Master 调用")
-    parser.add_argument("action", choices=["check", "prepare", "images", "tls", "dns-start", "dns-stop",
+    parser.add_argument("action", choices=["check", "prepare", "images", "tls", "dns-start", "dns-stop", "hosts-stop",
                                            "fresh-id", "fresh-check", "fresh-repair", "live-deps"])
     parser.add_argument("ip", type=ipv4)
     parser.add_argument("master", type=ipv4)
@@ -683,6 +728,9 @@ def remote_main():
         print(json.dumps(who))
     elif args.action in ("dns-start", "dns-stop"):
         bootstrap_dns(args.action == "dns-start")
+        join_hostname(who, args.action == "dns-start")
+    elif args.action == "hosts-stop":
+        join_hostname(who, False)
     elif args.action == "images":
         verify_files(BASE)
         try:

@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess as sp
+import time
 
 from offline import digest, read, require, run
 
@@ -131,18 +132,42 @@ def old_nft_only(output):
                     for s in errors))
 
 
-def cleanup_proxy(env):
-    proc = sp.run(["kube-proxy", "--cleanup"], env=env, text=True,
-                  stdout=sp.PIPE, stderr=sp.STDOUT)
-    if not proc.returncode:
-        return
-    # EL9.0 ships nft 0.9.8. kube-proxy probes the unused native nftables
-    # backend even in IPVS mode. Only tolerate that error after IPVS is empty.
-    require(proc.returncode == 1 and old_nft_only(proc.stdout)
-            and not Path("/proc/net/ip_vs").read_text().splitlines()[3:]
-            and not re.search(r"(?i)kube|cilium", read("nft", "list", "tables")),
-            "kube-proxy 清理失败 " + proc.stdout[-1200:])
-    print("已确认 nft 0.9.8 无原生 kube-proxy 表且 IPVS 已清空，继续检查兼容链")
+def busy_proxy_sets(output):
+    """The nft compat layer can release its ipset references asynchronously."""
+    errors = [s for s in output.splitlines() if s.startswith(("E", "F"))]
+    sets = re.findall(r"error destroying set ([^,\s]+),", output)
+    return (bool(sets) and all(re.fullmatch(r"KUBE-[A-Z0-9-]+", name) for name in sets)
+            and "Set cannot be destroyed: it is in use by a kernel component" in output
+            and any('"Error removing ipset"' in s for s in errors)
+            and all('"Error removing ipset"' in s or old_nft_only(s)
+                    or ("encountered an error while tearing down rules" in s and
+                        ('"Error running ProxyServer"' in s or '"command failed"' in s))
+                    for s in errors))
+
+
+def cleanup_proxy(env, *, worker=True):
+    for delay in (0, 1, 2, 4):
+        if delay:
+            print(f"集群 ipset 暂被内核引用，{delay} 秒后复核并重试 kube-proxy 清理", flush=True)
+            time.sleep(delay)
+            # Never repeat a global IPVS cleanup if a new frontend appeared.
+            require(not Path("/proc/net/ip_vs").read_text().splitlines()[3:],
+                    "重试清理前 IPVS 出现新服务，停止操作")
+        proc = sp.run(["kube-proxy", "--cleanup"], env=env, text=True, timeout=60,
+                      stdout=sp.PIPE, stderr=sp.STDOUT)
+        if not proc.returncode:
+            return
+        if (proc.returncode != 1 or Path("/proc/net/ip_vs").read_text().splitlines()[3:]
+                or re.search(r"(?i)kube|cilium", read("nft", "list", "tables"))):
+            break
+        # EL9.0 probes the unused native nftables backend in IPVS mode.
+        # A busy set is never accepted as success, even with this warning.
+        if worker and old_nft_only(proc.stdout):
+            print("已确认 nft 0.9.8 无原生 kube-proxy 表且 IPVS 已清空，继续检查兼容链")
+            return
+        if not busy_proxy_sets(proc.stdout):
+            break
+    raise RuntimeError("kube-proxy 清理失败 " + proc.stdout[-2400:])
 
 
 def cleanup(folder, namespaces, worker=False):
@@ -152,10 +177,7 @@ def cleanup(folder, namespaces, worker=False):
     for name in namespaces:
         if Path("/run/netns", name).exists():
             require(not read("ip", "netns", "pids", name), f"命名空间仍在使用 {name}")
-    if worker:
-        cleanup_proxy(env)
-    else:
-        run("kube-proxy", "--cleanup", env=env)
+    cleanup_proxy(env, worker=worker)
     # The pidfile contains the container PID (often 1), never signal that host PID.
     Path("/run/cilium/cilium.pid").unlink(missing_ok=True)
     run("cilium-dbg", "post-uninstall-cleanup", "--all-state", "--force", env=env)

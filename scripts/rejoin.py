@@ -28,11 +28,35 @@ def fingerprint(line):
         return 'SHA256:' + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip('=')
 with auth.open('r+') as src:
     fcntl.flock(src, fcntl.LOCK_EX)
-    old = src.read()
+    # Preserve non-project entries byte for byte, including CRLF and comments.
+    old = src.buffer.read().decode()
     lines = old.splitlines(keepends=True)
     entries = [s.rstrip('\r\n') for s in lines]
     owned = [fingerprint(s) for s in entries]
     wanted = data['retire']
+    # A comment by itself is never evidence of ownership. Only exact records
+    # installed by this Master are candidates, not generic or other-source keys.
+    managed = sorted(fp for fp in owned if fp)
+    def outside(bridge):
+        return hashlib.sha256(''.join(s for s, e, fp in zip(lines, entries, owned)
+                                      if not fp and e!=bridge).encode()).hexdigest()
+    if data['mode']=='inventory':
+        if len(managed)!=len(set(managed)):
+            sys.exit('部署授权重复，拒绝自动轮换')
+        for s, fp in zip(entries, owned):
+            if fp and not base64.b64decode(s.split()[2],validate=True).startswith(
+                    b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20'):
+                sys.exit('非标准 Ed25519 部署授权，拒绝自动轮换')
+        print(json.dumps(dict(managed=managed, outside=outside(data.get('bridge')))))
+        sys.exit(0)
+    if 'outside' in data:
+        if outside(data.get('bridge')) != data['outside']:
+            sys.exit('其他 SSH 登录授权已变化，拒绝改写')
+        allowed = set(wanted)
+        if data.get('line'):
+            allowed.add(fingerprint(data['line']))
+        if len(managed)!=len(set(managed)) or not set(managed)<=allowed:
+            sys.exit('本次记录之外的部署授权已变化，拒绝改写')
     if data['mode'] in ('check', 'stage'):
         if not all(owned.count(fp)==1 for fp in wanted):
             sys.exit('旧部署公钥没有唯一匹配，拒绝变更')
@@ -58,7 +82,7 @@ with auth.open('r+') as src:
             out.write(new)
             out.flush()
             os.fsync(out.fileno())
-        if auth.stat().st_ino!=os.fstat(src.fileno()).st_ino or auth.read_text()!=old:
+        if auth.stat().st_ino!=os.fstat(src.fileno()).st_ino or auth.read_bytes()!=old.encode():
             os.unlink(out.name)
             sys.exit('授权文件已变化')
         os.replace(out.name,auth)
@@ -94,6 +118,33 @@ def update(job, ssh, key, mode, line=None):
     run(*cmd, input=json.dumps(dict(job, mode=mode, line=line)), timeout=25)
 
 
+def inventory(job, ssh, key):
+    cmd = credential(job["ip"], key, ssh, ["python3", "-I", "-B", "-c", UPDATE])
+    result = json.loads(read(*cmd, input=json.dumps(dict(job, mode="inventory")), timeout=25))
+    require(re.fullmatch("[a-f0-9]{64}", result["outside"]) and
+            all(re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", f) for f in result["managed"]),
+            "部署授权指纹清单无效")
+    return result
+
+
+def reconcile(master, ip, machine, ssh):
+    """Retire stale exact-source project records only after testing the active key."""
+    job = dict(master=ipv4(master), ip=ipv4(ip), machine=machine, retire=[], bridge=None)
+    pub = pair(KEY)
+    active = read("ssh-keygen", "-lf", "-", input=pub + "\n").split()[1]
+    line = f'from="{master}",no-agent-forwarding,no-X11-forwarding ' + pub
+    verify(job, ssh, KEY)
+    before = inventory(job, ssh, KEY)
+    require(active in before["managed"], "未确认本次部署授权，拒绝回收旧公钥")
+    job.update(retire=[k for k in before["managed"] if k != active], outside=before["outside"])
+    if job["retire"]:
+        update(job, ssh, KEY, "prune", line)
+        verify(job, ssh, KEY)
+        require(inventory(job, ssh, KEY) == dict(managed=[active], outside=job["outside"]),
+                "部署密钥或其他登录授权复验失败")
+    return job["retire"]
+
+
 def verify(job, ssh, key):
     result = read(*credential(job["ip"], key, ssh, ["cat", "/etc/machine-id"]),
                   stdin=sp.DEVNULL, timeout=20)
@@ -109,7 +160,12 @@ def check(master, target, retire, ssh):
             "旧公钥需要完整 SHA256 指纹")
     info = dict(master=ipv4(master), ip=ip, machine=target["machine"], uid=target["uid"],
                 retire=sorted(set([old, *retire])))
+    verify(info, ssh, KEY)
+    found = inventory(info, ssh, KEY)
+    require(set(info["retire"]) <= set(found["managed"]), "当前或指定的旧部署公钥未唯一匹配")
+    info.update(retire=found["managed"], outside=found["outside"])
     update(info, ssh, KEY, "check")
+    print("核实待轮换的同来源部署公钥", len(info["retire"]), *info["retire"], flush=True)
     return info
 
 
@@ -117,7 +173,10 @@ def load(master, ip):
     path = location(ip)
     require(path.resolve() == path and path.is_dir() and path.stat().st_uid == 0
             and not path.stat().st_mode & 0o077, "重加凭据目录不可信")
-    info = json.loads((path / "job.json").read_text())
+    state = path / "job.json"
+    require(state.resolve() == state and state.is_file() and state.stat().st_uid == 0
+            and not state.stat().st_mode & 0o022, "重加凭据记录不可信")
+    info = json.loads(state.read_text())
     require(info["master"] == master and info["ip"] == ip, "重加凭据地址不匹配")
     require(re.fullmatch(r'from="' + re.escape(master) + r'",restrict,expiry-time="\d{14}" ' +
                          re.escape(pair(path / "identity")), info["bridge"]),
@@ -171,15 +230,39 @@ def precheck(master, uid, ssh):
 def consume(master, ip, ssh):
     path = location(ip)
     job = load(master, ip)
-    line = f'from="{master}",no-agent-forwarding,no-X11-forwarding ' + pair(KEY)
-    try:
+    pub = pair(KEY)
+    line = f'from="{master}",no-agent-forwarding,no-X11-forwarding ' + pub
+    if "outside" in job:
+        current = read("ssh-keygen", "-lf", "-", input=pub + "\n").split()[1]
+        # A newly generated key is absent by construction. Do not generate
+        # a failed SSH login just to decide whether to authorize it.
+        if current not in job["retire"] and job["expires"] > time.time():
+            try:
+                verify(job, ssh, path / "identity")
+            except sp.CalledProcessError:
+                # A previous successful prune can precede local cleanup.
+                # Only an independent login below can establish that fact.
+                print("限时授权已不可用，单独验证当前部署密钥", ip, flush=True)
+            else:
+                update(job, ssh, path / "identity", "authorize", line)
         verify(job, ssh, KEY)
-    except sp.CalledProcessError:
-        require(job["expires"] > time.time(), "临时授权已到期，请使用已核实的初始登录密钥和主机指纹")
-        verify(job, ssh, path / "identity")
-        update(job, ssh, path / "identity", "authorize", line)
-        verify(job, ssh, KEY)
+    else:
+        # Legacy jobs did not record the previous authorization inventory.
+        try:
+            verify(job, ssh, KEY)
+        except sp.CalledProcessError:
+            require(job["expires"] > time.time(), "临时授权已到期，请使用已核实的初始登录密钥和主机指纹")
+            verify(job, ssh, path / "identity")
+            update(job, ssh, path / "identity", "authorize", line)
+            verify(job, ssh, KEY)
     update(job, ssh, KEY, "prune", line)
     verify(job, ssh, KEY)
+    if "outside" in job:
+        require(pub == pair(KEY), "部署密钥在轮换期间发生变化")
+        # Do not exclude the bridge from the final digest. Its presence must fail.
+        final = inventory(dict(job, bridge=None), ssh, KEY)
+        require(final == {"managed": [current], "outside": job["outside"]},
+                "其他登录授权、临时凭据回收或新部署密钥复验失败")
+        print("部署公钥轮换复核通过", ip, current, "旧授权清单", len(job["retire"]), "其他授权未改变")
     shutil.rmtree(path)
-    print("新部署密钥验证成功，已回收临时凭据及指定的旧授权", ip)
+    print("当前部署密钥验证成功，已回收临时凭据及匹配的历史授权", ip)

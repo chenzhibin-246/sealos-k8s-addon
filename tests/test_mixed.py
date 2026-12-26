@@ -196,6 +196,45 @@ class Removal(unittest.TestCase):
         self.assertFalse(network.old_nft_only(message + "\nE0000 IPVS cleanup failed"))
         self.assertFalse(network.old_nft_only(message.replace("v0.9.8", "v1.0.0")))
 
+    NFT = ('E1227 proxier.go:735] "Error cleaning up nftables rules" '
+           'err="nft version must be v1.0.1 or later (got nftables v0.9.8 (E.D.S.))"')
+    BUSY = ('E1227 proxier.go:722] "Error removing ipset" err=<\n'
+            'error destroying set KUBE-HEALTH-CHECK-NODE-PORT, error: exit status 1('
+            'ipset v7.17: Set cannot be destroyed: it is in use by a kernel component\n'
+            ')\n > ipset="KUBE-HEALTH-CHECK-NODE-PORT"\n' + NFT + '\n'
+            'E1227 server.go:136] "Error running ProxyServer" '
+            'err="encountered an error while tearing down rules"')
+
+    def run_proxy(self, messages, ipvs=("",)*8, tables="", worker=True, error=False):
+        calls = [network.sp.CompletedProcess([], int(bool(out)), out) for out in messages]
+        with patch.object(Path, "read_text", side_effect=ipvs), \
+                patch.object(network, "read", return_value=tables), \
+                patch.object(network.time, "sleep") as sleep, \
+                patch.object(network.sp, "run", side_effect=calls) as run:
+            if error:
+                with self.assertRaises(RuntimeError):
+                    network.cleanup_proxy({}, worker=worker)
+            else:
+                network.cleanup_proxy({}, worker=worker)
+            return run.call_count, [x.args[0] for x in sleep.call_args_list]
+
+    def test_transient_kube_ipset_release_on_el9(self):
+        self.assertEqual(self.run_proxy([self.BUSY, self.NFT]), (2, [1]))
+        self.assertEqual(self.run_proxy([self.BUSY, ""], worker=False), (2, [1]))
+        self.assertEqual(self.run_proxy([self.NFT], worker=False, error=True), (1, []))
+
+    def test_busy_sets_stay_fatal_and_retries_are_bounded(self):
+        self.assertEqual(self.run_proxy([self.BUSY]*4, error=True), (4, [1, 2, 4]))
+        for text in (self.BUSY.replace("KUBE-", "LOCAL-"), self.BUSY + "\nE1234 IPVS failed",
+                     self.BUSY.replace("in use", "not permitted"), self.BUSY.replace("0.9.8", "1.0.0")):
+            self.assertEqual(self.run_proxy([text], error=True), (1, []))
+
+    def test_no_retry_with_ipvs_or_native_tables(self):
+        live = "a\nb\nc\nTCP listener"
+        self.assertEqual(self.run_proxy([self.BUSY], ipvs=[live], error=True), (1, []))
+        self.assertEqual(self.run_proxy([self.BUSY], ipvs=["", live], error=True), (1, [1]))
+        self.assertEqual(self.run_proxy([self.BUSY], tables="table ip kube-proxy", error=True), (1, []))
+
     def test_no_cancel_after_removal(self):
         job = {"uid": "u", "target": NODE, "master": FIRST, "remaining": {FIRST: "uid1"}}
         with patch.object(c, "guard", return_value=("u", {FIRST: NODES[FIRST]})), \

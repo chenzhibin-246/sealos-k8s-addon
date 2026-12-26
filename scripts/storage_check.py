@@ -1,6 +1,7 @@
 """Opt-in NFS CSI dynamic provisioning and remount check."""
 from contextlib import ExitStack
 from pathlib import PurePosixPath
+import hashlib
 import json
 import re
 import secrets
@@ -35,18 +36,28 @@ def test(master, nodes, server, share, image, config):
                          "tolerations": [{"key": "node-role.kubernetes.io/control-plane",
                                           "operator": "Exists", "effect": "NoSchedule"}],
                          "automountServiceAccountToken": False, "restartPolicy": "Never",
-                         "terminationGracePeriodSeconds": 1,
+                         "terminationGracePeriodSeconds": 10,
                          "securityContext": {"runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534},
                          "containers": [{"name": "check", "image": image, "imagePullPolicy": "Never",
-                                         "command": ["sleep", "420"],
+                                         "command": ["sh", "-ec", cmd],
                                          "volumeMounts": [{"name": "storage", "mountPath": "/proof"}]}],
                          "volumes": [{"name": "storage", "persistentVolumeClaim": {"claimName": "proof"}}]}})
         try:
-            local("wait", "--for=condition=Ready", "pod/" + name, "--timeout=150s")
-            actual = local("get", "pod", name, "-o", "jsonpath={.spec.nodeName}")
-            require(node == actual, "Pod 调度结果不符")
-            require(local("exec", name, "--", "sh", "-ec", cmd) == marker, "NFS 读写标记不符")
-            print("NFS CSI", name, node, "随机标记一致", flush=True)
+            # A one-shot pod completes the actual I/O. Do not delete a sleeping
+            # PID 1 after kubectl exec: that can leave a misleading Error event.
+            local("wait", "--for=jsonpath={.status.phase}=Succeeded", "pod/" + name, "--timeout=195s")
+            pod = json.loads(local("get", "pod", name, "-o", "json"))
+            require(node == pod["spec"]["nodeName"], "Pod 调度结果不符")
+            status = pod["status"]
+            containers = status.get("containerStatuses", [])
+            require(status["phase"] == "Succeeded" and len(containers) == 1
+                    and containers[0]["name"] == "check" and containers[0]["restartCount"] == 0
+                    and containers[0]["state"].get("terminated", {}).get("exitCode") == 0,
+                    "NFS 读写任务未正常结束 " + name)
+            output = local("logs", name, "-c", "check")
+            require(output == marker, "NFS 读写标记不符")
+            print("NFS CSI", name, node, "随机标记一致 Succeeded exit=0 SHA256",
+                  hashlib.sha256(output.encode()).hexdigest(), flush=True)
         finally:
             local("delete", "pod", name, "--ignore-not-found", "--timeout=100s")
 

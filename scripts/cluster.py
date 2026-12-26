@@ -666,10 +666,11 @@ def load_join_images(node, master):
         remote(node, master, "images")
 
 
-def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
+def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None, expected=None):
     require(not PENDING.exists(), "有未完成的扩容，请检查后运行 finish-add")
     require(not (STATE / "bootstrap.pending.json").exists(), "请先完成首节点安装验收")
     uid, nodes = guard(ip)
+    require(expected is None or uid == expected, "扩容前集群 UID 与预期不一致")
     require(len(set(addresses)) == len(addresses) and not set(addresses).intersection(nodes),
             "新 IP 重复或已在集群中")
     require(all(n["ready"] for n in nodes.values()), "已有节点未就绪")
@@ -715,14 +716,23 @@ def add(ip, addresses, role, plan, bootstrap_key=None, fingerprint=None):
 
     # Watch for containerd during join. Never replay sealos add. Only the
     # explicit remote temporary failure (EX_TEMPFAIL) allows reimport.
+    started = []
     try:
         for node in targets:
+            started.append(node)
             remote(node, ip, "dns-start")
         with futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
             tasks = [pool.submit(load_join_images, node, ip) for node in targets]
             run(*cmd, sealos_log=True)
             for task in tasks:
                 task.result()
+    except BaseException:
+        for node in started:
+            try:
+                remote(node, ip, "hosts-stop")
+            except (OSError, RuntimeError, sp.SubprocessError):
+                print("请复核本次临时主机名记录", node["ip"], node["stage"], file=sys.stderr)
+        raise
     finally:
         if CLUSTER.is_file():
             CLUSTER.chmod(0o600)
@@ -762,7 +772,7 @@ def cli():
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("check", "install", "resume", "verify", "install-k9s",
                  "add-master", "add-worker", "finish-add", "remove-worker", "reset", "reinstall"):
-        sub = actions.add_parser(name, allow_abbrev=name not in ("install", "check"))
+        sub = actions.add_parser(name, allow_abbrev=False)
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
         if name in ("check", "install"):
             sub.add_argument("--offline-dir", type=Path,
@@ -775,6 +785,9 @@ def cli():
             sub.add_argument("--before-reset", action="store_true", help="双机检查时附加重置清单和依赖预演")
             sub.add_argument("--worker-ip", type=ipv4, help="同时检查当前集群的 Worker，不移除节点")
         if name in ("reset", "reinstall"):
+            if name == "reset":
+                sub.add_argument("--offline-dir", type=Path, help="本地四分包，校验后自动生成临时清理目录")
+                sub.add_argument("--run-dir", type=Path, help="配合 --offline-dir 保存清理报告的全新目录")
             sub.add_argument("--plan", "--dry-run", action="store_true", help="预演并显示目标集群 UID")
             sub.add_argument("--expect-cluster-uid", help="确认要删除的 kube-system UID")
             sub.add_argument("--allow-storage-loss", action="store_true", help="允许删除带有 PV/PVC 的集群")
@@ -791,14 +804,42 @@ def cli():
             sub.add_argument("--host-fingerprint", help="可选，云控制台核验过的 Ed25519 SHA256 指纹")
             sub.add_argument("--ips", nargs="+", type=ipv4, required=True)
             sub.add_argument("--plan", action="store_true", help="暂存、核验后清理，不安装或加节点")
+            sub.add_argument("--expect-cluster-uid", help="可选，校验扩容前原集群 UID")
+            sub.add_argument("--isolate", action="store_true", help="对原 Master 和新增节点临时隔离公网并写报告")
+            sub.add_argument("--run-dir", type=Path, help="独立扩容验收目录，自动启用公网隔离")
+            sub.add_argument("--basic", action="store_true", help="仅执行常规扩容检查，适用于有业务或存储的现有集群")
+            if name == "add-worker":
+                sub.add_argument("--test-nfs", action="store_true",
+                                 help="单机扩至双机，隔离公网，验证 K9s 与临时 NFS 跨节点读写并写报告")
         if name == "install-k9s":
             sub.add_argument("--replace", action="store_true", help="备份并替换 /usr/local/bin/k9s")
         if name == "verify":
+            sub.add_argument("--test-nfs", action="store_true", help="独立复验原双机集群，隔离公网并临时测试 NFS")
+            sub.add_argument("--worker-ip", type=ipv4, help="--test-nfs 的现有 Worker 地址")
+            sub.add_argument("--run-dir", type=Path, help="--test-nfs 验收报告的新目录")
             sub.add_argument("--nfs-server", help="用于临时动态 PVC 验收的 NFS IPv4 地址")
             sub.add_argument("--nfs-share", help="用于验收的专用 NFSv4.1 共享路径")
             sub.add_argument("--k9s-ui", action="store_true", help="核对只读 K9s 节点和系统 Pod 界面")
             sub.add_argument("--smoke", action="store_true", help="创建临时资源逐节点验证数据路径")
     args = parser.parse_args()
+    if args.action == "verify":
+        if args.test_nfs:
+            if not args.worker_ip or args.nfs_server or args.nfs_share or args.smoke or args.k9s_ui:
+                parser.error("verify --test-nfs 需要 --worker-ip，仅用于独立双机临时 NFS 复验")
+            import lifecycle
+            return lifecycle.verify_storage(args)
+        if args.worker_ip or args.run_dir:
+            parser.error("verify --worker-ip 和 --run-dir 仅用于 --test-nfs")
+    if args.action == "reset":
+        if args.offline_dir is not None:
+            import lifecycle
+            return lifecycle.split_reset(args)
+        if args.run_dir:
+            parser.error("reset --run-dir 需要 --offline-dir")
+    if args.action.startswith("add-"):
+        import lifecycle
+        if lifecycle.managed(args):
+            return lifecycle.expand(args)
     if args.action in ("check", "install"):
         if args.offline_dir is not None:
             if args.action == "check" and (args.worker_ip or args.before_reset):
@@ -855,7 +896,8 @@ def cli():
         elif args.action == "finish-add":
             finish_add(ip, json.loads(PENDING.read_text()), retry=True)
         elif args.action.startswith("add-"):
-            add(ip, args.ips, args.action[4:], args.plan, args.bootstrap_key, args.host_fingerprint)
+            add(ip, args.ips, args.action[4:], args.plan, args.bootstrap_key, args.host_fingerprint,
+                args.expect_cluster_uid)
         else:
             install(ip, resume=args.action == "resume")
 

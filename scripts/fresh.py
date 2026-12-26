@@ -669,17 +669,22 @@ class SingleMaster(Installer):
             print("请保留整个工作目录。验收和扩容使用", self.kit / "k8s.py", flush=True)
 
 
-def single_master(master, directory, run_dir=None, *, check_only=False):
-    """Use the outer job lock and report even for a check-only run."""
+def local_args(master, directory, run_dir, check_only):
     if run_dir is not None:
         require(re.fullmatch(r"/[A-Za-z0-9._/-]+", str(run_dir)), "请指定不含空格的全新绝对任务路径")
-    a = argparse.Namespace(master_ip=master, worker_ip=None, offline_dir=Path(os.path.abspath(directory)),
+    return argparse.Namespace(master_ip=master, worker_ip=None, offline_dir=Path(os.path.abspath(directory)),
                            run_dir=run_dir, check_only=check_only, isolate=not check_only,
                            version="单机分包", sha256="", separate=True, archive=None, archives=None,
                            packages_dir=None, packages_tar=None, packages_sha256=None,
                            sealos_sha256=None, k8s_sha256=None, addons_sha256=None)
+
+
+def single_master(master, directory, run_dir=None, *, check_only=False, parent=None):
+    """Use the same code for standalone and nested single-Master installation."""
+    a = local_args(master, directory, run_dir, check_only)
     stages = MASTER_STAGES[:5] + ["cleanup"] if check_only else MASTER_STAGES
-    rt.launch(a, SingleMaster, stages, "空机预检" if check_only else "首次离线安装验收")
+    job = (a, SingleMaster, stages, "空机预检" if check_only else "首次离线安装验收")
+    return rt.subjob(parent, *job) if parent else rt.launch(*job)
 
 
 class Rebuild(Fresh):
