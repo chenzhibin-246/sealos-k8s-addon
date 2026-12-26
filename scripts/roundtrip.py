@@ -57,7 +57,7 @@ class Report:
         d = self.data
         lines = [f"# {d['version']} {self.title}", "",
                  f"**{d['result']}**　{d['start']} 至 {d.get('end', '执行中')}", "",
-                 f"Master {d['master']}　Worker {d['worker']}", "",
+                 f"Master {d['master']}" + (f"　Worker {d['worker']}" if d["worker"] else ""), "",
                  (f"预期 SHA256　`{d['sha256']}`" if d["sha256"] else "各文件摘要见验收记录"), "",
                  "| 阶段 | 结果 | 退出码 | 耗时（秒） | 开始时间 |",
                  "| --- | --- | ---: | ---: | --- |"]
@@ -175,6 +175,7 @@ class Workflow:
         self.master, self.worker = a.master_ip, a.worker_ip
         self.pkg = self.root / "fixture.deb"
         self.fixture_origin = "完整包内置"
+        self.parent = None
 
     def command(self, name, argv, cwd=None):
         print(now(), "开始执行", name, flush=True)
@@ -269,6 +270,12 @@ class Workflow:
         return self.a.archive or getattr(self.a, "separate", False)
 
     def guard(self, ip, action):
+        # Child jobs run in the same process under the parent's lock. A second
+        # nft table would reject packets before our counter could observe them.
+        if self.parent is not None:
+            require(ip in self.parent.guards and action in ("check", "on", "probe"),
+                    "上层隔离规则与本阶段主机不匹配")
+            return self.parent.guard(ip, "probe")
         script = host.resource("egress-check.sh")
         if self.local_media and action != "off":
             action += "-local"
@@ -449,6 +456,10 @@ class Workflow:
         return {"清理": "临时测试工具已清理"}
 
     def restore_guards(self):
+        if self.parent is not None:
+            if self.guards:
+                self.report.data["details"]["出口隔离"] = "已复测，外层任务在整体验收结束时统一撤销"
+            return
         failed = []
         for ip in reversed(self.guards):
             try:
@@ -511,6 +522,19 @@ class Workflow:
             self.report.data["end"] = now()
             self.report.save()
             print("验收报告", self.root / "report.md", flush=True)
+            if self.parent is None and self.report.data.get("mode") in {
+                    "expansion", "split-reset", "split-reset-plan", "single-then-expand", "single-expand-plan",
+                    "nfs-verify"}:
+                import lifecycle
+                try:
+                    lifecycle.bundle(self.root)
+                except Exception as exc:
+                    # Never mask a failure of a mutation, or encourage a second add/reset.
+                    print("验收包未生成，请直接查看任务目录，勿重放变更", type(exc).__name__, file=sys.stderr)
+                    if self.report.data["result"] == "PASS":
+                        self.report.data["details"]["证据归档"] = "失败，集群操作已完成，请核实报告后单独回传"
+                        self.report.save()
+                        raise RuntimeError("集群操作已完成，但证据归档失败，勿重复清理或扩容") from exc
 
 
 def arguments(argv=None):
@@ -531,6 +555,10 @@ def arguments(argv=None):
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--run-dir", type=Path, help="新建的任务目录，默认位于 /opt/sealos-release")
     parser.add_argument("--isolate", action="store_true", help="限制两端公网出口。本地包覆盖全部 15 阶段，联网包在下载后限制")
+    parser.add_argument("--single-then-expand", action="store_true",
+                        help="专用测试集群，四分包清理后先 install 单机再扩容 Worker，独立核对扩容 UID")
+    parser.add_argument("--plan", action="store_true",
+                        help="配合 --single-then-expand 只做双机、四分包和移除预检，不重置")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-nfs", action="store_true", help="启用一次性本机隔离 NFS 服务")
     mode.add_argument("--nfs-server", type=host.ipv4, help="现有专用测试 NFSv4.1 地址")
@@ -540,6 +568,9 @@ def arguments(argv=None):
     for uid in (a.expect_cluster_uid, a.expect_node_uid):
         require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid), "UID 格式错误")
     require(a.master_ip != a.worker_ip and a.expect_cluster_uid != a.expect_node_uid, "目标不能重复")
+    require(not a.plan or a.single_then_expand, "--plan 仅配合 --single-then-expand，未执行任何操作")
+    require(not a.single_then_expand or a.offline_dir,
+            "--single-then-expand 需要本地 --offline-dir，不允许切换到联网备料")
     if a.split_release is not None or a.offline_dir:
         require(not (a.sha256 or a.nfs_server or a.nfs_share or a.nfs_deb),
                 "分包重建固定隔离并使用内置 NFS 验收工具，不接受完整包摘要或外部 NFS 参数")
@@ -556,6 +587,7 @@ def arguments(argv=None):
             args.append("--source-on-worker")
         split = fresh_arguments(args)
         split.expect_cluster_uid, split.expect_node_uid = a.expect_cluster_uid, a.expect_node_uid
+        split.single_then_expand, split.plan = a.single_then_expand, a.plan
         return split
     require(not (a.host_fingerprint or a.source_on_worker or a.release_checksums),
             "旧完整包不支持分包参数，请改用 --split-release 或 --offline-dir")
@@ -578,6 +610,23 @@ def arguments(argv=None):
     return a
 
 
+def subjob(parent, a, workflow, stages, title):
+    """Only a live, locked workflow can delegate a fresh direct subdirectory."""
+    path = a.run_dir
+    require(path.parent == parent.root and path.resolve() == path and
+            not os.path.lexists(path) and re.fullmatch("[a-z-]+", path.name),
+            "子任务必须使用全新的独立目录")
+    path.mkdir(mode=0o700)
+    report = Report(path, a, stages, title)
+    job = workflow(a, report)
+    job.parent = parent
+    job.run()
+    require(report.data["result"] == "PASS" and list(report.data["stages"]) == stages
+            and all(s.get("code") == 0 and s["result"] == "PASS" for s in report.data["stages"].values()),
+            "子任务未完整通过 " + path.name)
+    return report.data
+
+
 def launch(a, workflow=Workflow, stages=STAGES, title="离线重装验收"):
     host.linux()
     os.environ.update(PYTHONDONTWRITEBYTECODE="1", DEBIAN_FRONTEND="noninteractive")
@@ -587,6 +636,9 @@ def launch(a, workflow=Workflow, stages=STAGES, title="离线重装验收"):
     with open("/run/sealos-roundtrip.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = a.run_dir or Path("/opt/sealos-release") / ("run-" + secrets.token_hex(8))
+        if getattr(a, "offline_dir", None) and (not a.worker_ip or getattr(a, "single_then_expand", False)):
+            require(a.offline_dir not in path.parents and a.offline_dir != path,
+                    "单机任务目录不能写入输入介质，请用 --run-dir 指定离线目录以外的新目录")
         require(path.is_absolute() and path.resolve() == path and not os.path.lexists(path),
                 "任务目录必须是全新的绝对路径，不能包含链接")
         for parent in path.parents:
@@ -600,10 +652,14 @@ def launch(a, workflow=Workflow, stages=STAGES, title="离线重装验收"):
         print("任务目录", path, flush=True)
         report = Report(path, a, stages, title)
         workflow(a, report).run()
+        return report.data
 
 
 def main():
     a = arguments()
+    if getattr(a, "single_then_expand", False):
+        import lifecycle
+        return lifecycle.rehearse(a)
     if getattr(a, "separate", False):
         from fresh import Rebuild, STAGES as fresh_stages
         launch(a, Rebuild, fresh_stages, "双节点分包重建及离线首装验收")

@@ -170,6 +170,51 @@ class Unattended(unittest.TestCase):
         with patch.object(fetch, "urlopen", return_value=r), self.assertRaises(RuntimeError):
             fetch.request(r.url, 0, 2)
 
+    def test_nfs_one_shot_io_and_evidence(self):
+        for fail in ("", "wrong node", "nonzero exit", "mismatched data"):
+            created = {}
+            removed = []
+            ns = "sealos-csi-" + "a"*12
+            marker = "b"*32
+            def run(*args, **kwargs):
+                self.assertNotIn("exec", args)
+                if "create" in args and "-f" in args:
+                    doc = json.loads(kwargs["input"])
+                    if doc["kind"] == "Pod":
+                        created[doc["metadata"]["name"]] = doc
+                if "delete" in args:
+                    removed.append(args[args.index("delete")+2])
+                if "get" in args:
+                    if "pvc" in args:
+                        return "pvc-test"
+                    if "pv" in args:
+                        return ns if "jsonpath={.spec.storageClassName}" in args else ""
+                    name = args[args.index("pod")+1]
+                    return json.dumps({"spec":{"nodeName": "other" if fail=="wrong node" else
+                                                ("master" if name=="writer" else "worker")},
+                                       "status":{"phase":"Succeeded","containerStatuses":[
+                                            dict(name="check", restartCount=0, state={
+                                                "terminated":{"exitCode":int(fail=="nonzero exit")}})]}})
+                if "logs" in args:
+                    return "bad" if fail=="mismatched data" and "reader-0" in args else marker
+            with patch.object(storage_check, "read", side_effect=run), \
+                    patch.object(storage_check.secrets,"token_hex",side_effect=["a"*12,marker]):
+                def task():
+                    storage_check.test(MASTER, {MASTER:dict(name="master",role="master"),
+                                                WORKER:dict(name="worker",role="worker")},
+                                       "127.0.0.1","/","image","cfg")
+                if fail:
+                    with self.assertRaises(RuntimeError):
+                        task()
+                else:
+                    task()
+                    self.assertEqual(list(created),["writer","reader-0"])
+                    self.assertIn(marker,created["writer"]["spec"]["containers"][0]["command"][-1])
+                    self.assertEqual(created["reader-0"]["spec"]["containers"][0]["command"],
+                                     ["sh","-ec","cat /proof/test"])
+                self.assertEqual(removed[-3:],["proof",ns,ns])
+                self.assertEqual(removed[:-3],list(created))
+
     def test_nfs_test_namespace_cleaned_on_failure(self):
         commands = []
 
