@@ -114,6 +114,10 @@ class Standalone(unittest.TestCase):
         self.assertEqual(self.script, singlefile.render())
         self.assertEqual(self.script, (ROOT/"k8s.py").read_bytes(), "重新生成仓库根目录 k8s.py")
 
+    def test_checkout_entry_checksum_matches_the_published_filename(self):
+        expected = offline.digest(ROOT / "k8s.py") + "  k8s.py\n"
+        self.assertEqual((ROOT / "k8s.py.sha256").read_text("ascii"), expected)
+
     def test_no_adjacent_files_or_pythonpath(self):
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as cwd:
             entry = Path(folder)/"k8s.py"

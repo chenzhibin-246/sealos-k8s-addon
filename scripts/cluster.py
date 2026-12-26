@@ -483,7 +483,7 @@ def check_environment(master, worker=None):
     if not any(os.path.lexists(p) for p in (BASE, host.DEPS, KIT / "tools")):
         check_host(master, "master")
         host.clean_host()
-        print("空机基础检查通过。未提供离线包，尚未验证依赖和镜像，请在完整包目录执行 install。")
+        print("空机基础检查通过。尚未验证依赖和镜像，请使用 check --offline-dir 或在旧完整包目录预检。")
         return
     install(master, check=True)
 
@@ -762,8 +762,15 @@ def cli():
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("check", "install", "resume", "verify", "install-k9s",
                  "add-master", "add-worker", "finish-add", "remove-worker", "reset", "reinstall"):
-        sub = actions.add_parser(name)
+        sub = actions.add_parser(name, allow_abbrev=name not in ("install", "check"))
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
+        if name in ("check", "install"):
+            sub.add_argument("--offline-dir", type=Path,
+                             help="单机首装或预检，扫描四个本地分包和同名 .sha256。安装后保留任务目录中的 sealos-kit/")
+            sub.add_argument("--run-dir", type=Path, help="配合 --offline-dir 使用的全新绝对路径，默认在 /opt/sealos-release 下创建")
+        if name == "install":
+            sub.add_argument("--check-only", action="store_true", help="配合 --offline-dir 仅预检，等价于 check --offline-dir")
+            sub.add_argument("--isolate", action="store_true", help="单机分包正式首装默认隔离公网，预检不启用")
         if name == "check":
             sub.add_argument("--before-reset", action="store_true", help="双机检查时附加重置清单和依赖预演")
             sub.add_argument("--worker-ip", type=ipv4, help="同时检查当前集群的 Worker，不移除节点")
@@ -792,6 +799,17 @@ def cli():
             sub.add_argument("--k9s-ui", action="store_true", help="核对只读 K9s 节点和系统 Pod 界面")
             sub.add_argument("--smoke", action="store_true", help="创建临时资源逐节点验证数据路径")
     args = parser.parse_args()
+    if args.action in ("check", "install"):
+        if args.offline_dir is not None:
+            if args.action == "check" and (args.worker_ip or args.before_reset):
+                parser.error("--offline-dir 仅用于首台空机，不能与 --worker-ip 或 --before-reset 同用")
+            # The staged install runs under the usual cluster lock. Never hold it
+            # while launching the separate media workflow or its child commands.
+            import fresh
+            return fresh.single_master(args.master_ip, args.offline_dir, args.run_dir,
+                                       check_only=args.action == "check" or args.check_only)
+        if args.run_dir or (args.action == "install" and (args.check_only or args.isolate)):
+            parser.error("单机 --run-dir、--check-only 和 --isolate 需要 --offline-dir。旧完整包预检请使用 check")
     host.linux()
     if args.action in ("reset", "reinstall", "remove-worker") and official.selected(BASE):
         require(kubernetes_image() == K8S_IMAGE,

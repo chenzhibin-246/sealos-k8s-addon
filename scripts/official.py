@@ -200,7 +200,7 @@ def checksum(path, explicit=None, pinned_members=False):
     return explicit
 
 
-def scan(root):
+def scan(root, *, split_only=False):
     require(root.is_dir() and root.resolve() == root, "离线目录不存在或包含链接，请指定真实本地目录")
     files, companions = [], []
 
@@ -222,13 +222,19 @@ def scan(root):
                 files.append(p)
 
     def only(candidates, hint):
-        require(len(candidates) == 1, f"发现 {len(candidates)} 个候选，{hint}，或直接指定 " + OPTIONS)
+        alternative = "" if split_only else "，或直接指定 " + OPTIONS
+        require(len(candidates) == 1, f"发现 {len(candidates)} 个候选，{hint}" + alternative)
         return candidates[0]
 
     cli = only([p for p in files if p.name.startswith("sealos_") and p.name.endswith(".tar.gz")],
                "请仅保留一个 sealos_X.Y.Z_linux_amd64.tar.gz")
     image = only([p for p in files if p.suffix == ".tar"],
                  "请仅保留一个 Kubernetes 镜像 .tar，移走增量包和其他镜像")
+    if split_only:
+        companion = only([p for p in companions if p.name == COMPONENTS], "请仅保留一个 " + COMPONENTS)
+        packages = only([p for p in files if p.name == linux_packages.ARCHIVE],
+                        "请仅保留一个 Linux 依赖包 " + linux_packages.ARCHIVE)
+        return cli, image, companion, packages
     companion = only([p for p in companions if p.name in SPLIT] or companions,
                      MEDIA_HELP + "，仅保留一个来源")
     return cli, image, companion

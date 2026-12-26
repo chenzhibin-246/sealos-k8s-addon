@@ -220,7 +220,7 @@ def files_to_send():
     require(not ENTRY or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\.py", ENTRY.name),
             "请将单文件入口保存为 k8s.py 再执行")
     require((BASE / "SHA256SUMS").is_file() and (DEPS / "SHA256SUMS").is_file(),
-            "缺少离线制品，请将完整包校验并解压后，在包内运行 k8s.py")
+            "缺少离线制品。新机使用 install --offline-dir，已有集群请从正式任务的 sealos-kit/k8s.py 或旧完整目录运行")
     names = [ENTRY.name if ENTRY else "scripts/offline.py"]
     if (KIT / "official.lock").exists():
         import official

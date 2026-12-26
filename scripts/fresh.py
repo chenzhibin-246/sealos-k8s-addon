@@ -8,6 +8,7 @@ import shutil
 import subprocess as sp
 import sys
 import tarfile
+import tempfile
 
 import acceptance as checks
 import access
@@ -119,7 +120,131 @@ def arguments(argv=None):
     return a
 
 
-class Fresh(rt.Workflow):
+class Installer(rt.Workflow):
+    """Shared private kit, compatibility checks and expandable first control plane."""
+
+    def split_archive(self):
+        try:
+            self.selection, self.companion = official.stage_inputs(self.a, self.kit)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError) as exc:
+            raise RuntimeError("官方包或校验文件无法解析，请检查 Sealos tar.gz 和 .sha256。" + official.OCI_HELP) from exc
+        target = self.selection
+        print("Sealos", target["cli"], "Kubernetes", target["ref"], flush=True)
+        return {"包来源": "分别指定三个归档" if self.a.archives and not self.a.offline_dir else "本地目录自动识别",
+                "Sealos 归档 SHA256": target["cli_sha"],
+                "Kubernetes 归档 SHA256": target["image_sha"], "集群镜像": target["ref"],
+                "兼容性": "linux/amd64，Sealos 与 Kubernetes 版本、rootfs、containerd、OCI 摘要通过"}
+
+    def integrity(self):
+        if self.a.separate:
+            try:
+                packages = official.package_source(self.a, self.companion)
+                self.files = official.stage_kit(self.kit, self.selection, self.companion,
+                                                explicit=self.a.addons_sha256, packages_dir=packages,
+                                                packages_sha256=self.a.packages_sha256)
+            except (OSError, ValueError, EOFError, tarfile.TarError) as exc:
+                raise RuntimeError("配套组件读取失败，请检查磁盘及组件来源。" + official.MEDIA_HELP) from exc
+            require(self.files["k8s.py"] == digest(host.ENTRY), "入口变化，请核对 k8s.py 校验文件")
+            rt.atomic(self.root / "manifest.json", json.dumps(self.files, indent=2))
+            result = {"单文件 SHA256": self.files["k8s.py"],
+                      "配套组件": f"内置清单 {len(official.addons())} 个文件 SHA256 均通过"}
+            if packages:
+                self.fixture_origin = "Linux 依赖目录，deb/nfs-check"
+                paths = linux_packages.layout(official.addons())
+                result["配套组件"] = f"{len(official.component_pins())} 个独立组件文件 SHA256 均通过"
+                result["Linux 依赖"] = (f"DEB {sum(n.endswith('.deb') for n in paths)} 个（含 NFS 验收专用 1 个），"
+                                      f"RPM {sum(n.endswith('.rpm') for n in paths)} 个，格式和 SHA256 均通过")
+        else:
+            result = super().integrity()
+        require([n for n in self.files if n.endswith(".py")] == ["k8s.py"], "请使用只有 k8s.py 的完整包")
+        require(self.files.get("tools/" + host.NFS_DEB) == host.NFS_SHA, "请重新构建含 NFS 验收工具的完整包")
+        base = self.kit / "sealos-k8s-offline"
+        result["Sealos CLI 目标版本"] = host.sealos_version(base)
+        require(profiles.select(self.kit, self.primary)[0] == self.kit, "请以 Ubuntu 22.04 依赖为基础包")
+        return result
+
+    def command(self, name, argv, cwd=None):
+        try:
+            if name not in ("install", "add-worker"):
+                return super().command(name, argv, cwd)
+            # Keep the two mutations independent of the SSH terminal, with no retry or prompt.
+            log = self.root / (name + ".log")
+            log.touch(mode=0o600, exist_ok=False)
+            run("systemd-run", "--wait", "--unit=sealos-" + self.tag + "-" + name,
+                "--property=StandardInput=null", "--property=Restart=no", "--property=UMask=0022",
+                "--property=StandardOutput=append:" + str(log), "--property=StandardError=inherit",
+                "--setenv=DEBIAN_FRONTEND=noninteractive", "--working-directory=" + str(self.kit),
+                *argv, stdin=sp.DEVNULL)
+            return log.read_text(errors="replace")
+        except sp.CalledProcessError as exc:
+            note = {"install": "检查集群与 bootstrap.pending.json，按实际状态使用 resume",
+                    "add-worker": "检查成员及 add.pending.json，按实际状态使用 finish-add",
+                    "worker-dependencies": "检查 RPM 签名、发行版密钥或系统依赖，禁止跳过验签",
+                    "master-check": "核对主机工具、Sealos CLI 和离线系统依赖",
+                    "download": "核对发布版本、网络连接和可信 SHA256"}.get(name, "核对阶段日志后处理")
+            log = self.root / (name + ".log")
+            if name == "master-check" and log.is_file():
+                detail = next((s for s in log.read_text(errors="replace").splitlines()
+                               if s.startswith("操作失败 ") and not host._SENSITIVE.search(s)), "")
+                if detail:
+                    note = detail[:120] + "。请更换不匹配的文件或修复主机依赖后重试"
+            if name == "worker-dependencies" and log.is_file():
+                detail = log.read_text(errors="replace")
+                if "NOKEY 350d275d" in detail:
+                    note = "缺少 Rocky 9 公钥 NOKEY 350d275d。只预检不会导入，正式 fresh 会先独立验签再修复"
+            error = RuntimeError(f"{name} 退出码 {exc.returncode}，请查看 {name}.log。{note}")
+            error.returncode = exc.returncode
+            raise error from exc
+
+    def target_hosts(self, version):
+        if version.startswith("v1.35."):
+            cmd = ("stat", "-fc", "%T", "/sys/fs/cgroup")
+            try:
+                systems = [("Master", read(*cmd))]
+                if self.worker:
+                    systems.append(("Worker", self.remote(*cmd)))
+                for role, kind in systems:
+                    require(kind == "cgroup2fs",
+                            f"{role} 不支持 {version}，请启用统一 cgroup v2，重启后用 stat -fc %T /sys/fs/cgroup 核对")
+            except (OSError, sp.SubprocessError) as exc:
+                raise RuntimeError("无法检查 cgroup v2，请在目标机核对 stat -fc %T /sys/fs/cgroup 的输出") from exc
+            self.report.data["details"]["cgroup"] = "已核对所有目标主机 cgroup v2"
+
+    def master_dependencies(self):
+        master_output = self.command("master-check", self.cli("check"))
+        if self.a.separate:
+            base = self.kit / official.BASE
+            version = official.selected(base)["ref"].rsplit(":", 1)[1]
+            self.target_hosts(version)
+            official.check_charts(base, version)
+            self.report.data["details"]["Chart 兼容性"] = f"按 Kubernetes {version} 离线渲染 4 个 Chart 通过"
+        return master_output
+
+    def check_cluster(self, joined):
+        uid, nodes = c.guard(self.master, self.kit / official.BASE)
+        expected = {self.master: (self.first, "master")}
+        if joined:
+            expected[self.worker] = (self.second, "worker")
+        require(set(nodes) == set(expected) and uid == self.uid, "集群身份或成员发生变化")
+        for ip, (identity, role) in expected.items():
+            n = nodes[ip]
+            require(c.match(identity, n) and n["role"] == role and n["ready"],
+                    f"{ip} 节点身份或角色不符，或尚未就绪")
+        require(nodes[self.master]["uid"] == self.master_uid, "控制面节点 UID 变化")
+        if joined and hasattr(self, "worker_uid"):
+            require(nodes[self.worker]["uid"] == self.worker_uid, "Worker UID 变化")
+        return nodes
+
+    def install_master(self):
+        output = self.command("install", self.cli("install"))
+        self.uid, nodes = c.guard(self.master, self.kit / official.BASE)
+        self.master_uid = nodes[self.master]["uid"]
+        self.check_cluster(False)
+        return {"新集群 UID": self.uid, "Master UID": self.master_uid,
+                "首装网络请求": rt.network_result(output, 6)}
+
+
+class Fresh(Installer):
     """No path to remove, reset or reinstall. Use the initial SSH identity until cleanup."""
 
     def __init__(self, a, report):
@@ -286,16 +411,7 @@ grep -Ex 'disableforwarding no' <<< "$config"
 
     def archive(self):
         if self.a.separate:
-            try:
-                self.selection, self.companion = official.stage_inputs(self.a, self.kit)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError) as exc:
-                raise RuntimeError("官方包或校验文件无法解析，请检查 Sealos tar.gz 和 .sha256。" + official.OCI_HELP) from exc
-            target = self.selection
-            print("Sealos", target["cli"], "Kubernetes", target["ref"], flush=True)
-            return {"包来源": "分别指定三个归档" if self.a.archives else "本地目录自动识别",
-                    "Sealos 归档 SHA256": target["cli_sha"],
-                    "Kubernetes 归档 SHA256": target["image_sha"], "集群镜像": target["ref"],
-                    "兼容性": "linux/amd64，Sealos 与 Kubernetes 版本、rootfs、containerd、OCI 摘要通过"}
+            return self.split_archive()
         if not self.downloaded and not self.a.source_on_worker:
             return super().download()
         if not self.downloaded:
@@ -306,87 +422,14 @@ grep -Ex 'disableforwarding no' <<< "$config"
         return {"包来源": "隔离前备料" if self.downloaded else "Worker 本地文件经内网 SSH 回传"}
 
     def integrity(self):
-        if self.a.separate:
-            try:
-                packages = official.package_source(self.a, self.companion)
-                self.files = official.stage_kit(self.kit, self.selection, self.companion,
-                                                explicit=self.a.addons_sha256, packages_dir=packages,
-                                                packages_sha256=self.a.packages_sha256)
-            except (OSError, ValueError, EOFError, tarfile.TarError) as exc:
-                raise RuntimeError("配套组件读取失败，请检查磁盘及组件来源。" + official.MEDIA_HELP) from exc
-            require(self.files["k8s.py"] == digest(host.ENTRY), "入口变化，请核对 k8s.py 校验文件")
-            rt.atomic(self.root / "manifest.json", json.dumps(self.files, indent=2))
-            result = {"单文件 SHA256": self.files["k8s.py"],
-                      "配套组件": f"内置清单 {len(official.addons())} 个文件 SHA256 均通过"}
-            if packages:
-                self.fixture_origin = "Linux 依赖目录，deb/nfs-check"
-                paths = linux_packages.layout(official.addons())
-                result["配套组件"] = f"{len(official.component_pins())} 个独立组件文件 SHA256 均通过"
-                result["Linux 依赖"] = (f"DEB {sum(n.endswith('.deb') for n in paths)} 个（含 NFS 验收专用 1 个），"
-                                      f"RPM {sum(n.endswith('.rpm') for n in paths)} 个，格式和 SHA256 均通过")
-        else:
-            result = super().integrity()
-        require([n for n in self.files if n.endswith(".py")] == ["k8s.py"], "请使用只有 k8s.py 的完整包")
-        require(self.files.get("tools/" + host.NFS_DEB) == host.NFS_SHA, "请重新构建含 NFS 验收工具的完整包")
-        base = self.kit / "sealos-k8s-offline"
-        result["Sealos CLI 目标版本"] = host.sealos_version(base)
-        require(profiles.select(self.kit, self.primary)[0] == self.kit, "请以 Ubuntu 22.04 依赖为基础包")
+        result = super().integrity()
         self.worker_root, self.worker_deps = profiles.select(self.kit, self.secondary)
         return result
 
-    def command(self, name, argv, cwd=None):
-        try:
-            if name not in ("install", "add-worker"):
-                return super().command(name, argv, cwd)
-            # Keep the two mutations independent of the SSH terminal, with no retry or prompt.
-            log = self.root / (name + ".log")
-            log.touch(mode=0o600, exist_ok=False)
-            run("systemd-run", "--wait", "--unit=sealos-" + self.tag + "-" + name,
-                "--property=StandardInput=null", "--property=Restart=no", "--property=UMask=0022",
-                "--property=StandardOutput=append:" + str(log), "--property=StandardError=inherit",
-                "--setenv=DEBIAN_FRONTEND=noninteractive", "--working-directory=" + str(self.kit),
-                *argv, stdin=sp.DEVNULL)
-            return log.read_text(errors="replace")
-        except sp.CalledProcessError as exc:
-            note = {"install": "检查集群与 bootstrap.pending.json，按实际状态使用 resume",
-                    "add-worker": "检查成员及 add.pending.json，按实际状态使用 finish-add",
-                    "worker-dependencies": "检查 RPM 签名、发行版密钥或系统依赖，禁止跳过验签",
-                    "master-check": "核对主机工具、Sealos CLI 和离线系统依赖",
-                    "download": "核对发布版本、网络连接和可信 SHA256"}.get(name, "核对阶段日志后处理")
-            log = self.root / (name + ".log")
-            if name == "master-check" and log.is_file():
-                detail = next((s for s in log.read_text(errors="replace").splitlines()
-                               if s.startswith("操作失败 ") and not host._SENSITIVE.search(s)), "")
-                if detail:
-                    note = detail[:120] + "。请更换不匹配的文件或修复主机依赖后重试"
-            if name == "worker-dependencies" and log.is_file():
-                detail = log.read_text(errors="replace")
-                if "NOKEY 350d275d" in detail:
-                    note = "缺少 Rocky 9 公钥 NOKEY 350d275d。只预检不会导入，正式 fresh 会先独立验签再修复"
-            error = RuntimeError(f"{name} 退出码 {exc.returncode}，请查看 {name}.log。{note}")
-            error.returncode = exc.returncode
-            raise error from exc
-
-    def target_hosts(self, version):
-        if version.startswith("v1.35."):
-            cmd = ("stat", "-fc", "%T", "/sys/fs/cgroup")
-            try:
-                for role, kind in (("Master", read(*cmd)), ("Worker", self.remote(*cmd))):
-                    require(kind == "cgroup2fs",
-                            f"{role} 不支持 {version}，请启用统一 cgroup v2，重启后用 stat -fc %T /sys/fs/cgroup 核对")
-            except (OSError, sp.SubprocessError) as exc:
-                raise RuntimeError("无法检查 cgroup v2，请核对 SSH 及两机 stat -fc %T /sys/fs/cgroup 的输出") from exc
-            self.report.data["details"]["cgroup"] = "两机均已启用 cgroup v2"
-
     def dependencies(self):
-        master_output = self.command("master-check", self.cli("check"))
+        master_output = self.master_dependencies()
         sources = sorted(n for n in self.files if n.startswith("sealos-k8s-offline/"))
         if self.a.separate:
-            base = self.kit / official.BASE
-            version = official.selected(base)["ref"].rsplit(":", 1)[1]
-            self.target_hosts(version)
-            official.check_charts(base, version)
-            self.report.data["details"]["Chart 兼容性"] = f"按 Kubernetes {version} 离线渲染 4 个 Chart 通过"
             sources.append(official.LOCK)
         size = sum((self.kit / n).stat().st_size for n in sources)
         size += sum((self.worker_root / n).stat().st_size for n in self.worker_deps)
@@ -417,21 +460,6 @@ grep -Ex 'disableforwarding no' <<< "$config"
             result["自动修复"] = "已导入系统自带的 Rocky 9 正式公钥，并完成系统验签与 DNF 事务预演"
         return result
 
-    def check_cluster(self, joined):
-        uid, nodes = c.guard(self.master, self.kit / official.BASE)
-        expected = {self.master: (self.first, "master")}
-        if joined:
-            expected[self.worker] = (self.second, "worker")
-        require(set(nodes) == set(expected) and uid == self.uid, "集群身份或成员发生变化")
-        for ip, (identity, role) in expected.items():
-            n = nodes[ip]
-            require(c.match(identity, n) and n["role"] == role and n["ready"],
-                    f"{ip} 节点身份或角色不符，或尚未就绪")
-        require(nodes[self.master]["uid"] == self.master_uid, "控制面节点 UID 变化")
-        if joined and hasattr(self, "worker_uid"):
-            require(nodes[self.worker]["uid"] == self.worker_uid, "Worker UID 变化")
-        return nodes
-
     def probe(self):
         require(self.guards == [self.master, self.worker], "两端公网限制未生效")
         for ip in self.guards:
@@ -440,12 +468,7 @@ grep -Ex 'disableforwarding no' <<< "$config"
     def install(self):
         self.preflight()
         self.probe()
-        output = self.command("install", self.cli("install"))
-        self.uid, nodes = c.guard(self.master, self.kit / official.BASE)
-        self.master_uid = nodes[self.master]["uid"]
-        self.check_cluster(False)
-        return {"新集群 UID": self.uid, "Master UID": self.master_uid,
-                "首装网络请求": rt.network_result(output, 6)}
+        return self.install_master()
 
     def trust(self):
         self.check_cluster(False)
@@ -527,6 +550,136 @@ grep -Ex 'disableforwarding no' <<< "$config"
         actions = [self.preflight, self.hosts, self.archive, self.integrity, self.dependencies, self.install,
                    self.trust, self.plan, self.add, self.check, self.verify, self.components, self.nfs, self.health]
         self.execute(actions[:len(self.report.order) - 1])
+
+
+MASTER_STAGES = ["preflight", "hosts", "archive", "integrity", "dependencies", "install", "verify", "cleanup"]
+
+
+class SingleMaster(Installer):
+    """Only local split media. No Worker credentials, network download or reset."""
+
+    def begin(self):
+        self.report.data["mode"] = "master-check" if self.a.check_only else "master-install"
+        self.preview = None
+
+    def preflight(self):
+        require(host.ENTRY and host.ENTRY.is_file(), "请使用已核验的单文件 k8s.py")
+        require(shutil.disk_usage(self.root).free >= 5 * 1024**3, "任务目录请预留至少 5 GiB 空闲空间")
+        current = host.fresh_identity(self.master)
+        if hasattr(self, "first"):
+            require(current == self.first, "首台 Master 身份已变化，停止安装")
+        self.first = current
+        self.primary = read(*OS)
+        require(self.primary == "ubuntu\n22.04\nx86_64", "单机首装需要 Ubuntu 22.04 x86_64 空机")
+        return {"空机核验": "首台 Master，无需 Worker", "系统": profiles.profile(self.primary)}
+
+    def hosts(self):
+        with (self.root / "hosts.log").open("x") as log:
+            summary = c.check_host(self.master, "master", strict=True, log=log)
+        try:
+            self.guard(self.master, "check")
+        except (OSError, sp.SubprocessError) as exc:
+            raise RuntimeError("检查 egress.log、nft、systemd-run 和默认路由。预检未启用隔离") from exc
+        return {"Master 部署条件": summary}
+
+    def archive(self):
+        # Select the four files once. Do not fall back to a legacy kit or downloads.
+        cli, image, companion, packages = official.scan(self.a.offline_dir, split_only=True)
+        official.check_roles(cli, image, companion)
+        official.check_packages(packages)
+        self.a.archives = (cli, image, companion)
+        self.a.packages_tar = packages
+        self.a.packages_sha256 = official.checksum(packages, pinned_members=True)
+        self.a.addons_sha256 = official.checksum(companion, pinned_members=True)
+        if self.a.check_only:
+            self.preview = tempfile.TemporaryDirectory(dir=self.root)
+            self.kit = Path(self.preview.name) / "sealos-kit"
+        result = self.split_archive()
+        result.update({"组件包 SHA256": self.a.addons_sha256, "Linux 依赖归档 SHA256": self.a.packages_sha256})
+        return result
+
+    def integrity(self):
+        result = super().integrity()
+        # The Ubuntu profile was verified above. Keep Rocky too, even though
+        # no Worker is present yet. Both will be selected by cluster.stage().
+        profiles.select(self.kit, linux_packages.PROFILES["rpm"][1])
+        return result
+
+    def cli(self, action, *args):
+        entry = self.kit / "k8s.py"
+        require(entry.is_file() and not entry.is_symlink() and digest(entry) == self.files["k8s.py"],
+                "工作目录的 k8s.py 已变化，拒绝执行")
+        return [sys.executable, "-I", "-B", "-u", str(entry), action, "--master-ip", self.master, *args]
+
+    def dependencies(self):
+        output = self.master_dependencies()
+        require("预检完成，未安装或修改主机" in output, "首台主机预检未完成，请查看 master-check.log")
+        result = {"系统依赖": "Ubuntu 离线安装模拟通过，已核对 K9s 及 Sealos CLI"}
+        for line in output.splitlines():
+            if re.fullmatch(r"离线依赖待处理 DEB (无|[a-zA-Z0-9.,:_%+~ -]+)", line):
+                result["Master 待处理依赖"] = line.split(" ", 1)[1]
+        return result
+
+    def probe(self):
+        require(self.guards == [self.master], "首台 Master 未启用临时出口隔离")
+        self.guard(self.master, "probe")
+
+    def install(self):
+        require(not self.a.check_only, "预检任务不得安装")
+        self.preflight()
+        self.guards.append(self.master)
+        self.guard(self.master, "on")
+        self.report.data["details"]["隔离开始"] = rt.now() + " 首台 Master"
+        self.probe()
+        return self.install_master()
+
+    def verify(self):
+        self.check_cluster(False)
+        output = self.command("verify", self.cli("verify", "--k9s-ui"))
+        pods = re.search(r"(?m)^K9s 只读终端已核对 pods ([1-9]\d*)$", output)
+        require("K9s 只读终端已核对 nodes 1" in output.splitlines() and pods, "请检查 verify.log 中的 K9s 验收")
+        base = self.kit / official.BASE
+        require(official.selected(base) == self.selection, "集群镜像或 Sealos 版本记录发生变化")
+        version = self.selection["ref"].rsplit(":", 1)[1]
+        require(json.loads(c.kube("get", "--raw=/version"))["gitVersion"] == version,
+                f"API Server 与目标 {version} 不符，请核对集群镜像")
+        expected = host.sealos_binary_sha(base=base)
+        binary = shutil.which("sealos")
+        require(binary and digest(Path(binary)) == expected, "已安装的 Sealos 与选定归档不符")
+        run("sealos", "inspect", self.selection["ref"], stdout=sp.DEVNULL)
+        rejoin.pair(host.KEY)
+        self.check_cluster(False)
+        self.probe()
+        return {"控制面": f"Kubernetes {version}，1 个 Ready Master，etcd、TLS、指标和四个配套组件通过",
+                "K9s 只读视图": f"1 个节点，{pods[1]} 个 Pod", "Sealos 程序 SHA256": expected,
+                "存储": "已检查 NFS CSI 驱动和节点注册，未测试外部共享读写",
+                "维护入口": str(self.kit / "k8s.py"), "扩容": "在原 Master 使用 add-master 或 add-worker，无需重装"}
+
+    def cleanup(self):
+        if self.preview:
+            self.preview.cleanup()
+        return {"工作目录": "仅保留预检记录" if self.a.check_only else "保留当前任务的工作目录与日志"}
+
+    def run(self):
+        actions = [self.preflight, self.hosts, self.archive, self.integrity, self.dependencies]
+        if not self.a.check_only:
+            actions += [self.install, self.verify]
+        self.execute(actions)
+        if not self.a.check_only:
+            print("请保留整个工作目录。验收和扩容使用", self.kit / "k8s.py", flush=True)
+
+
+def single_master(master, directory, run_dir=None, *, check_only=False):
+    """Use the outer job lock and report even for a check-only run."""
+    if run_dir is not None:
+        require(re.fullmatch(r"/[A-Za-z0-9._/-]+", str(run_dir)), "请指定不含空格的全新绝对任务路径")
+    a = argparse.Namespace(master_ip=master, worker_ip=None, offline_dir=Path(os.path.abspath(directory)),
+                           run_dir=run_dir, check_only=check_only, isolate=not check_only,
+                           version="单机分包", sha256="", separate=True, archive=None, archives=None,
+                           packages_dir=None, packages_tar=None, packages_sha256=None,
+                           sealos_sha256=None, k8s_sha256=None, addons_sha256=None)
+    stages = MASTER_STAGES[:5] + ["cleanup"] if check_only else MASTER_STAGES
+    rt.launch(a, SingleMaster, stages, "空机预检" if check_only else "首次离线安装验收")
 
 
 class Rebuild(Fresh):

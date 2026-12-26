@@ -57,7 +57,7 @@ class Report:
         d = self.data
         lines = [f"# {d['version']} {self.title}", "",
                  f"**{d['result']}**　{d['start']} 至 {d.get('end', '执行中')}", "",
-                 f"Master {d['master']}　Worker {d['worker']}", "",
+                 f"Master {d['master']}" + (f"　Worker {d['worker']}" if d["worker"] else ""), "",
                  (f"预期 SHA256　`{d['sha256']}`" if d["sha256"] else "各文件摘要见验收记录"), "",
                  "| 阶段 | 结果 | 退出码 | 耗时（秒） | 开始时间 |",
                  "| --- | --- | ---: | ---: | --- |"]
@@ -587,6 +587,9 @@ def launch(a, workflow=Workflow, stages=STAGES, title="离线重装验收"):
     with open("/run/sealos-roundtrip.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = a.run_dir or Path("/opt/sealos-release") / ("run-" + secrets.token_hex(8))
+        if getattr(a, "offline_dir", None) and not a.worker_ip:
+            require(a.offline_dir not in path.parents and a.offline_dir != path,
+                    "单机任务目录不能写入输入介质，请用 --run-dir 指定离线目录以外的新目录")
         require(path.is_absolute() and path.resolve() == path and not os.path.lexists(path),
                 "任务目录必须是全新的绝对路径，不能包含链接")
         for parent in path.parents:

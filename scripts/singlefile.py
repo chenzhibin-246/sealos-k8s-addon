@@ -29,10 +29,11 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
-  新机双节点首装    fresh          python3 k8s.py fresh --help  （加 --check-only 仅预检）
+  新机单 Master    install        python3 k8s.py install --master-ip 192.168.7.10 --offline-dir /opt/offline
+  新机双节点首装    fresh          python3 k8s.py fresh --help  （与单机共用四个分包，均可加 --check-only 仅预检）
   分包离线首装      fresh          分别指定 --sealos-tar、--k8s-tar 和 --addons-tar，或用 --offline-dir 自动扫描
   Linux 依赖包                     自动读取 linux-packages-amd64.tar.gz，可用 --packages-tar 或 --packages-dir 指定
-  空白主机首次安装  install        python3 k8s.py install --master-ip 192.168.7.10
+  已有完整工作目录  install        在 sealos-kit/ 内运行 python3 k8s.py install --master-ip 192.168.7.10
   查看集群与 K9s    verify         python3 k8s.py verify --master-ip 192.168.7.10 --k9s-ui
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
   增加 Master       add-master     python3 k8s.py add-master --master-ip 192.168.7.10 --ips 192.168.7.11 192.168.7.12
@@ -41,7 +42,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
   已有双节点重建    roundtrip      --split-release v1.8.1 或 --offline-dir，核对两个 UID 后清理并执行 15 阶段首装
 
 只想检查两台已入群的机器时，给 check 加 --worker-ip 192.168.7.20。
-首次安装、扩容和重装自动检查主机。分包首装后请保留任务中的 sealos-kit/ 工作目录，用于验收与扩容。
+首次安装、扩容和重装自动检查主机。单机或双机首装后从任务目录的 sealos-kit/k8s.py 验收和增加节点，无需重装。
 其他操作    install-k9s 安装工具  /  resume 续装  /  finish-add 扩容收尾
 删除操作    remove-worker 移除节点  /  reset 清空单节点  /  reinstall 单节点重装
 测试环境    roundtrip 删除原集群数据、重建双节点集群并验收。用 --archive 本地包或 --version 联网获取
@@ -71,10 +72,11 @@ def start():
         del sys.argv[1]
         sys.argv[0] = "k8s.py " + action
     sys.dont_write_bytecode = True
+    master_flow = action in ("install", "check")
     for name in LIBRARIES:
-        if name == "split_release" and target not in ("fresh", "roundtrip"):
+        if name == "split_release" and target not in ("fresh", "roundtrip") and not master_flow:
             break
-        if name == "fresh" and target != "roundtrip":
+        if name == "fresh" and target != "roundtrip" and not master_flow:
             break
         module = ModuleType(name)
         module.__file__ = str(entry.parent / "scripts" / (name + ".py"))
