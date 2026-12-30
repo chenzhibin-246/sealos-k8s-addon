@@ -276,7 +276,8 @@ class Local(unittest.TestCase):
             self.assertTrue(json.loads((self.root/"nfs.json").read_text())["resources_reclaimed"])
 
     def test_standalone_nfs_verify_dispatch_without_mutation(self):
-        with patch.object(rt, "launch") as launch, patch.object(c, "add") as add:
+        with patch.object(host, "KIT", self.root / "kit"), \
+                patch.object(rt, "launch") as launch, patch.object(c, "add") as add:
             self.cli("verify","--test-nfs","--worker-ip",W,"--run-dir",str(self.root/"job"))
             a, workflow, stages, _ = launch.call_args.args
             self.assertIs(workflow, flow.StorageVerification)

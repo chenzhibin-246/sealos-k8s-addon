@@ -84,6 +84,14 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 
 ## 开发和测试
 
+### Rocky 9.0 单机首装与常驻 NFS
+
+- `fresh.SingleMaster` 仅允许本版分包中列出的系统指纹。装配阶段先验证原始 DEB、RPM 路径和摘要，再通过 `profiles.set_primary` 切换新工作目录的主依赖，最后生成 `manifest.json`。备用系统的依赖保留在 `host-profiles/`。原始归档、内置摘要、双机首装及重装的角色限制不变。
+- 单机预检和正式首装均复用工作目录的入口。遇到 `NOKEY 350d275d` 时核对锁定的 Rocky 系统清单。预检在私有 RPM 库验签和模拟，正式安装才允许导入发行公钥并重做 DNF 测试。旧版完整目录和常规扩容保留原有验签要求。
+- `nfs_disk.py` 和 `nfs_server.py` 内嵌到单文件。预检检查路径、工具、磁盘、导出和端口。选择本地存储的正式首装在集群通过验收后才进入 `nfs` 阶段，重新比对磁盘身份、集群 UID 和默认存储类。未选择存储时，预检和首装仍为 6、8 阶段。已有集群可通过 `setup-nfs` 单独操作。
+- `storage_check.test` 的临时存储类路径用于旧版专用共享验收。常驻路径省略 PVC 的 `storageClassName`，核对默认绑定、PV 的 CSI 参数、非 root 写入与重新挂载、宿主机文件及归档。不得删除常驻存储类或递归清理用户目录。
+- 本地运行 `python3 -B -m unittest discover -s tests -p test_nfs_storage.py -v` 和完整套件。实机按[存储部署](docs/DEPLOYMENT.md#rocky-nfs)操作。新盘测试只用可以销毁的空盘，复用现场用 `setup-nfs --check-only`，再用 `--verify-rw`。比较前后挂载 ID、UUID、服务启动时间、存储类 UID 和资源版本、集群 UID、原有 PV/PVC。不要在已有集群重放首装。
+
 ### 单机分包首装与扩容回归
 
 仓库根目录的 `k8s.py.sha256` 只校验同目录的当前入口。历史发布清单保留当时的入口摘要，不随仓库入口的变化改写。交付说明见 [部署手册](docs/DEPLOYMENT.md#p04)。

@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import cluster
 import k9s_tool as k9s
 import offline
+import removal
 
 spec = importlib.util.spec_from_file_location("builder", ROOT / "scripts/build-kit.py")
 builder = importlib.util.module_from_spec(spec)
@@ -98,6 +99,8 @@ class K9sTest(unittest.TestCase):
         ip = "192.168.7.10"
         argv = ["cluster.py", "install-k9s", "--master-ip", ip, "--replace"]
         with patch.object(sys, "argv", argv), patch.object(offline, "linux"), \
+             patch.object(removal, "JOURNAL", self.root / "remove.pending.json"), \
+             patch.object(cluster.reset, "JOURNAL", self.root / "reset"), \
              patch.object(cluster, "open", return_value=(self.root / "lock").open("a")), \
              patch.object(cluster, "guard") as guard, patch.object(cluster, "install") as init, \
              patch.object(k9s, "install") as install:

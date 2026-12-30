@@ -1,19 +1,19 @@
 # sealos-k8s-addon  从零部署 Kubernetes
 
-**v1.9.0 部署者手册 · 单机首装、双机建群与后续扩容**
+**当前分支部署手册 · Ubuntu 或 Rocky 单机、常驻 NFS、双机建群与扩容**
 
 [GitHub 项目](https://github.com/chenzhibin-246/sealos-k8s-addon) · [v1.9.0 发布页](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) · [安装文件 SHA256 清单](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/SHA256SUMS) · [下载 PDF 手册](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos-k8s-addon-v1.9.0-deployment.pdf)
 
-示例使用可以替换的私网地址。Markdown 和 PDF 共用相同章节编号，可按目录或 PDF 书签跳转。首次执行请先读第一节，只选符合现状的操作。
+示例中的地址均需替换为现场私网地址。使用当前提交的 [k8s.py](../k8s.py) 和 [k8s.py.sha256](../k8s.py.sha256)。v1.9.0 发布页的脚本、总清单和 PDF 对应历史版本，尚无 Rocky 单机和常驻 NFS 功能。四个数据包可以继续使用 v1.9.0 的附件。
 
 - **起步**　[01 选择路线](#p01) · [02 登录云主机](#p02) · [03 主机与网络要求](#p03)
 - **准备安装包**　[04 下载脚本与四个分包](#p04) · [05 上传与校验](#p05)
-- **A　单机首装**　[06 单机带包预检](#p06) · [07 单机安装](#p07) · [08 8 阶段验收与交接](#p08)
+- **A　单机首装**　[06 单机带包预检](#p06) · [07 单机安装](#p07) · [Rocky 单机与常驻 NFS](#rocky-nfs) · [08 验收与交接](#p08)
 - **B　双机首装**　[09 建立初始授权](#p09) · [10 核对指纹并预检](#p10) · [11 正式安装](#p11) · [12 15 阶段验收](#p12) · [13 交接与撤销授权](#p13)
 - **C　保留集群加节点**　[14 恢复原集群入口](#p14) · [15 授权和预演](#p15) · [16 加入 Worker 并复核](#p16) · [17 更多节点和 Master](#p17)
 - **按需操作**　[18 插件、K9s 与 NFS](#p18) · [19 联网下载与回传](#p19) · [20 自选官方版本](#p20)
 - **维护与恢复**　[21 移除 Worker](#p21) · [22 单 Master 卸载或重装](#p22) · [23 双节点重建](#p23) · [24 常见错误处理](#p24) · [25 中断后恢复](#p25)
-- **参数手册**　[26 14 个子命令](#p26) · [27 主机、SSH 与预检](#p27) · [28 本地分包与摘要](#p28) · [29 下载与旧完整包](#p29) · [30 扩容和清理](#p30) · [31 验收、工具与帮助](#p31)
+- **参数手册**　[26 15 个子命令](#p26) · [27 主机、SSH 与预检](#p27) · [28 本地分包与摘要](#p28) · [29 下载与旧完整包](#p29) · [30 扩容和清理](#p30) · [31 验收、工具与帮助](#p31)
 
 <a id="p01"></a>
 
@@ -25,11 +25,13 @@ sealos-k8s-addon 是一套离线部署工具。你只操作 `k8s.py`，它会调
 
 | 现状 | 用什么 | 执行命令 | 入口 |
 |---|---|---|---|
-| A · 一台新机 | v1.9.0 脚本和四个分包 | `install` | [只装一台，之后再扩](#p06) |
-| B · 两台新机 | v1.9.0 脚本和四个分包 | `fresh` | [一次装好两台机器](#p09) |
+| A · 一台 Ubuntu 22.04 或 Rocky 9.0 新机 | 当前入口和四个分包 | `install` | [单机预检](#p06) |
+| A · Rocky 单机同时安装共享存储 | 上述文件和独立数据盘 | `install --data-disk` | [常驻 NFS](#rocky-nfs) |
+| 已有集群，补齐存储 | 当前入口，数据盘或已有共享 | `setup-nfs` | [单独配置存储](#rocky-nfs) |
+| B · 两台新机 | 当前入口和四个分包 | `fresh` | [一次装好两台机器](#p09) |
 | C · 已有集群 | 原安装工作目录 | `add-worker　add-master` | [加入 Worker 或 Master](#p14) |
 
-> A、B 先看 [登录](#p02)、[主机条件](#p03) 和 [下载与校验](#p04)，再选一种首装方案。已有集群直接走 C，不重复首装。
+> A、B 先看 [登录](#p02)、[主机条件](#p03) 和 [下载与校验](#p04)，再选一种首装方案。已有集群补存储用 `setup-nfs`，扩容走 C，不重复首装。
 
 ### 先把机器和窗口对应起来
 
@@ -41,7 +43,7 @@ sealos-k8s-addon 是一套离线部署工具。你只操作 `k8s.py`，它会调
 
 ### 一套文件，选一种安装方式
 
-从 [v1.9.0 发布页](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) 下载同一套 `k8s.py`、四个分包及各自的 SHA256 校验文件。示例使用 Sealos `5.1.1` 和 Kubernetes `v1.33.6`。先在第 4 节取齐 10 个安装文件，再按第 5 节上传、校验。
+示例使用 Sealos `5.1.1` 和 Kubernetes `v1.33.6`。先在第 4 节取齐当前单文件入口、四个归档和五份校验文件，再按第 5 节上传、校验。
 
 > **通过标准**　单机以后可以直接增加 Worker，无需清理或重装。扩容后集群 UID 不变，节点数增加，控制面仍只有一台。
 
@@ -121,7 +123,7 @@ ip -6 route show default
 
 | 要核对的项目 | 继续部署需要满足的条件 |
 | --- | --- |
-| 系统和身份 | 首台 Master 选 Ubuntu 22.04，Worker 选 Ubuntu 22.04 或 Rocky Linux 9.0。均为 x86_64，Python ≥ 3.9，内核 ≥ 5.10，systemd 和 cgroup 可用。名称、IP、machine-id 各自唯一。 |
+| 系统和身份 | 单机 Master 支持 Ubuntu 22.04 或 Rocky Linux 9.0。双机首装仍用 Ubuntu 22.04 Master，Worker 选 Ubuntu 22.04 或 Rocky Linux 9.0。均为 x86_64，Python ≥ 3.9，内核 ≥ 5.10，systemd 和 cgroup 可用。名称、IP、machine-id 各自唯一。 |
 | 资源和空间 | 每台至少 2 核、系统可见内存 2 GiB，建议 4 GiB 以上。关闭 Swap，校准时间。每台 /var/lib 留至少 10 GiB。另留下载、解包、日志空间。A 和 B 的任务盘至少 5 GiB，分包重建至少 10 GiB，Worker /var/tmp 建议留 5 GiB 以上。 |
 | 系统工具 | 需要 Bash、OpenSSH、ip、ss、curl、tar、sha256sum、OpenSSL、iptables、modprobe、findmnt 等。两条路线都需要 nft 和 systemd-run。缺工具时从可信系统介质补齐，分包只覆盖指定依赖。 |
 | 空机 | 不能有旧集群、独立容器运行时、占用的集群端口、遗留网卡或未完成任务。检查 overlay、br_netfilter 和 Cilium 内核能力。发现残留先核实归属。 |
@@ -146,26 +148,29 @@ ip -6 route show default
 
 | 点击下载 | 用途 | 同名校验文件 |
 | --- | --- | --- |
-| [k8s.py](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s.py) | 本版部署入口 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s.py.sha256) |
+| [k8s.py](../k8s.py) | 仓库当前入口，点 Raw 或下载原始文件 | [.sha256](../k8s.py.sha256) |
 | [sealos_5.1.1_linux_amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos_5.1.1_linux_amd64.tar.gz) | Sealos 二进制程序 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos_5.1.1_linux_amd64.tar.gz.sha256) |
 | [kubernetes-v1.33.6.tar](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/kubernetes-v1.33.6.tar) | 原始 OCI 集群镜像 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/kubernetes-v1.33.6.tar.sha256) |
 | [k8s-addons-amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s-addons-amd64.tar.gz) | Helm、四个插件和 K9s | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/k8s-addons-amd64.tar.gz.sha256) |
 | [linux-packages-amd64.tar.gz](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/linux-packages-amd64.tar.gz) | DEB、RPM 和 NFS 验收工具 | [.sha256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/linux-packages-amd64.tar.gz.sha256) |
 
-> **注意**　只取 [v1.9.0 发布页](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) 的 Assets 中上表所列 10 个文件。PDF 手册、手册校验文件和 [SHA256SUMS](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/SHA256SUMS) 可留在操作电脑上。Source code、旧版完整包和增量包都无需下载。
+> **注意**　入口和入口摘要必须来自同一可信提交。其余 8 个文件均从 [v1.9.0 发布页](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) 取得。不要用历史总清单校验新入口。无需额外的 Rocky 适配脚本。
 
 ### 也可以在电脑终端一次下载
 
-**操作电脑 · 用 Bash 和 curl 下载。已经手动下载就跳过**
+**操作电脑 · 在已核对的本分支仓库根目录执行。已经手动下载就跳过**
 
 ```bash
 (
   set -e
   mkdir -m 700 "$HOME/sealos-media"
+  REF=$(git rev-parse --verify HEAD)
+  git show "$REF:k8s.py" > "$HOME/sealos-media/k8s.py"
+  git show "$REF:k8s.py.sha256" > "$HOME/sealos-media/k8s.py.sha256"
   cd "$HOME/sealos-media"
   P=chenzhibin-246/sealos-k8s-addon
   URL="https://github.com/$P/releases/download/v1.9.0"
-  for f in k8s.py sealos_5.1.1_linux_amd64.tar.gz \
+  for f in sealos_5.1.1_linux_amd64.tar.gz \
     kubernetes-v1.33.6.tar k8s-addons-amd64.tar.gz \
     linux-packages-amd64.tar.gz
   do
@@ -223,8 +228,8 @@ ENTRY="$D/k8s.py"
     fi
     sha256sum -c "$1.sha256"
   }
-  verify_release_file k8s.py \
-    5e7ab68a9472a21316666129fd30d9b7bc8b8187ba52e9eca18479d3584ffc00
+  sha256sum -c k8s.py.sha256
+  python3 -I -B k8s.py setup-nfs --help >/dev/null
   verify_release_file sealos_5.1.1_linux_amd64.tar.gz \
     8437466aa34bb54f6de70ca141a891a24f9e6b64fc8e40a85b177682bb312ff2
   verify_release_file kubernetes-v1.33.6.tar \
@@ -237,7 +242,7 @@ ENTRY="$D/k8s.py"
 )
 ```
 
-> **注意**　本节只用于第 4 节的固定组合。遇到 FAILED、校验文件不符或缺失时停下。不要对损坏的文件重新计算摘要。如另外下载了本版 SHA256SUMS，可在安装文件目录运行 `sha256sum -c SHA256SUMS` 一次核对这五项。PDF 用它自己的 .sha256 单独校验。
+> **注意**　本节只用于第 4 节的固定组合。先对照可信提交中的 [入口摘要](../k8s.py.sha256)。遇到 FAILED、校验文件不符或缺失时停下，不要对损坏的文件重新计算摘要。若提示 `setup-nfs` 不是可用命令，请重新取得当前入口和摘要。
 
 > **导航**　选一条继续　[A　只有一台 Master](#p06)　　[B　Master 和 Worker 一起装](#p09)　·　[排错](#p24)
 
@@ -245,7 +250,7 @@ ENTRY="$D/k8s.py"
 
 ## 06　A　单机首装 · 先检查这一台空机和离线包
 
-按第 2～5 节登录、取包并校验。现在只需要一台 Ubuntu 22.04 x86_64。单机不用填写 Worker 地址、登录私钥或指纹。若 Master 已经是本项目部署的集群，请直接去 [加入新节点](#p14)。
+按第 2～5 节登录、取包并校验。准备一台 Ubuntu 22.04 或 Rocky Linux 9.0 x86_64 专用空机。单机不用填写 Worker 地址、登录私钥或指纹。已有集群可 [补齐常驻存储](#rocky-nfs) 或 [加入新节点](#p14)。
 
 ### A1　确认使用新版入口
 
@@ -280,7 +285,7 @@ python3 -I -B -u "$ENTRY" install --master-ip "$MASTER" \
 | --- | --- |
 | 主机和系统 | 本机身份、空机状态、系统、磁盘、端口及临时隔离条件符合要求。 |
 | 离线介质 | 四个归档与校验文件齐备，Sealos、Kubernetes 和镜像架构匹配，组件与 DEB/RPM 清单有效。 |
-| 安装模拟 | 核实实际 Sealos CLI、K9s 归档，模拟 Ubuntu 依赖安装，按实际 K8s 版本渲染 4 个 Chart。 |
+| 安装模拟 | 核实实际 Sealos CLI、K9s 归档，模拟 Ubuntu APT 或 Rocky RPM/DNF 事务，按实际 K8s 版本渲染 4 个 Chart。 |
 
 > **通过标准**　应看到总状态 `**PASS**` 和 `6`。预检写报告和日志，清理预检临时目录，未安装集群，未启用出口隔离。正式安装仍会自动执行全部检查。
 
@@ -290,7 +295,7 @@ python3 -I -B -u "$ENTRY" install --master-ip "$MASTER" \
 
 ## 07　A　单机首装 · 用四个分包一键安装 Master
 
-在同一 Master 的 root Bash 窗口执行。已核对第 5 节摘要、第 6 节预检结果和本机 IP 后再继续。正式命令本身带预检，可以独立运行。
+在同一 Master 的 root Bash 窗口执行。以下为仅安装集群和插件的命令。需要同时部署常驻存储时，先看 [带存储的首装命令](#rocky-nfs)，只执行一种方案。正式命令本身会再预检。
 
 ### A3　执行一次正式安装
 
@@ -326,11 +331,128 @@ python3 -I -B -u "$ENTRY" install --master-ip "$MASTER" \
 
 > **导航**　[下一步　读报告并保存扩容入口](#p08)　·　[安装中断后检查](#p25)
 
+<a id="rocky-nfs"></a>
+
+### A3 可选 · Rocky Linux 9.0 单机部署 NFS Server 和默认 StorageClass
+
+**只装 Rocky 单机集群**时，直接按 A1～A3 运行。脚本自动按系统指纹选择 Rocky 的 17 个 RPM，保留 Ubuntu 22.04 的备用依赖。双机 `fresh`、`roundtrip` 及单机 `reset/reinstall` 仍要求 Ubuntu 22.04 控制面。
+
+**遇到 NOKEY 350d275d** 时，单机预检核对系统自带公钥的归属、完整性和 [Rocky 9 完整指纹](https://rockylinux.org/resources/gpg-key-info)，只用临时密钥库验签，并在系统 RPM 清单副本中模拟事务。经授权正式安装时才重新核验、导入发行公钥并执行离线 DNF 测试事务。需要 GnuPG、SQLite 格式的 RPM 数据库。指纹、签名或已安装包版本不符时停止。不要关闭签名检查。
+
+**要提供共享存储**时，按下表选择一条路线。只有本机部署模式会准备数据盘。所有参数都在同一台 Master 上输入。
+
+| 场景 | 子命令 | 会做什么 |
+| --- | --- | --- |
+| Rocky 9.0 空机与空数据盘 | `install --offline-dir` 加 `--data-disk` | 先检查系统、磁盘和介质。集群验收通过后准备 XFS、NFSv4 和默认存储类 |
+| 已有本项目的 Rocky 9.0 单节点集群 | `setup-nfs --data-disk` | 保留集群。可补齐服务或复验完全匹配的配置 |
+| 已有私网 NFSv4 共享 | `setup-nfs --external-nfs` 或单机首装加 `--external-nfs` | 只接入共享。不登录远端，不操作磁盘、NFS 服务和共享根目录权限 |
+
+#### 1　准备本机数据盘
+
+在云控制台核对单独挂载的业务数据盘，记录容量、序列号或 WWN 和主机私网 IP。下例用 `/dev/vdb`。盘符随环境变化，不能仅凭盘符或大小决定是否初始化。
+
+```bash
+lsblk -b -o NAME,TYPE,SIZE,SERIAL,WWN,FSTYPE,UUID,MOUNTPOINTS
+findmnt -no SOURCE /
+ip -br -4 addr
+wipefs --no-act --output DEVICE,OFFSET,TYPE,UUID,LABEL /dev/vdb
+```
+
+- 初装前确保主机有 `xfsprogs`、`psmisc`（含 `fuser`）、`util-linux`、`udevadm`、`systemd-escape` 和内核 `nfsd` 模块。新机的 `nfs-utils` 由四分包离线安装。已有集群补装时需已有 `nfs-utils` 和正常的 NFS CSI 控制器与节点插件。
+- 支持独立可写整盘。检查挂载、分区、下级设备、swap、fstab、文件系统签名和抽样数据。抽样无法证明全盘为空，必须独立确认没有要保留的数据。没有可靠序列号或 WWN 时停止。
+- 路径要使用专用的绝对路径。父目录可由脚本创建。已有父目录必须归 root 所有、权限 0700。禁止软链接、系统目录和非空的未挂载目录。已准备的 XFS 需按 UUID 写入 fstab 并已挂在指定目录，初次导出前必须为空。
+- 本地服务地址必须是网卡上实际配置的私网 IPv4。仅授权本节点路由的来源 IP，开启 `root_squash`，不修改云安全组。与其他导出或已有 2049 监听冲突时停止。
+
+#### 2　设置参数，先预检再安装
+
+下列示例使用 Bash 数组。新节点从原始分包目录运行。已装集群优先使用本版正式任务的 `sealos-kit/k8s.py`。原来使用 v1.9.0 默认镜像的集群，可将经核验的新入口单独放在 root 私有目录下执行 `setup-nfs`，保留原工作目录和清单。
+
+```bash
+MASTER=192.168.7.10
+D=/opt/offline
+ENTRY="$D/k8s.py"
+DISK=/dev/vdb
+SHARE=/data/nfs-data/k8s_data
+SERVER="$MASTER"
+NFS=(--master-ip "$MASTER" --data-disk "$DISK" --nfs-mount-path "$SHARE"
+     --nfs-server-ip "$SERVER" --storage-class nfs-client)
+```
+
+**空机首装和已有集群二选一**。先选定 `CMD`，后续预检和正式操作保持同一组参数。
+
+```bash
+# 空机首装
+CMD=(install --offline-dir "$D")
+
+# 已有集群时改为执行下面这一行，取消行首的 # 号
+# CMD=(setup-nfs)
+
+python3 -I -B -u "$ENTRY" "${CMD[@]}" "${NFS[@]}" --check-only
+```
+
+**新盘初始化会创建 XFS。** 仅在预检通过、盘符和序列号均与独立核实的空盘相符时，运行下面两行。不要用自动取值的命令代替对序列号的核实。
+
+```bash
+read -r -p '已确认可以初始化的磁盘序列号或 WWN ' SERIAL
+python3 -I -B -u "$ENTRY" "${CMD[@]}" "${NFS[@]}" --format-empty-disk "$SERIAL"
+```
+
+**复用已按 UUID 挂载的 XFS** 时，跳过上面的初始化命令，只运行这一行。
+
+```bash
+python3 -I -B -u "$ENTRY" "${CMD[@]}" "${NFS[@]}"
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `--data-disk` | 选择本地数据盘，支持整盘路径和 `/dev/disk/by-id/` 稳定链接 |
+| `--nfs-mount-path` 或 `--mount-path` | 挂载点和共享路径，默认 `/data/nfs-data/k8s_data`。外部模式必填 |
+| `--nfs-server-ip` 或 `--nfs-server` | 本地默认使用 `--master-ip`。外部模式必填，地址要在私网内 |
+| `--storage-class` | 默认 `nfs-client`。已有其他默认类、同名配置不一致或可能接管未绑定 PVC 时停止 |
+| `--format-empty-disk SERIAL` | 仅用于已核实的空盘，已有文件系统不会重新格式化 |
+| `--check-only` | 预检，不格式化、不挂载、不启服务、不创建存储类。`setup-nfs` 也接受 `--plan` |
+| `--verify-rw` | 仅用于 `setup-nfs` 本地模式，对已有匹配配置创建临时 PVC 复验，与预检互斥 |
+
+#### 3　查看结果与复验
+
+```bash
+findmnt -M "$SHARE" -o SOURCE,UUID,FSTYPE,TARGET
+df -hT "$SHARE"
+systemctl is-enabled nfs-server
+systemctl is-active nfs-server
+exportfs -v
+kubectl get sc
+kubectl get csidriver nfs.csi.k8s.io
+python3 -I -B -u "$ENTRY" setup-nfs "${NFS[@]}" --verify-rw
+```
+
+本机使用 `/etc/exports.d/k8s-data.exports` 和 `/etc/nfs.conf.d/90-k8s-server.conf`。NFS 服务通过 systemd 检查挂载点与 UUID，并限制传统 mountd 网络监听。脚本只在需要时备份并更新 fstab 和 Rocky 中的 `rdma=y`。服务启动时必须能使用对应私网地址。配置完全匹配时，重复执行不会格式化、重启服务或替换存储类。
+
+本地首次创建存储类时，程序创建一个未填写 `storageClassName` 的 32 MiB RWX PVC。写入 Pod 退出后由新 Pod 重新挂载并读回标记，再核对数据盘上的实际文件和删除 PVC 后的归档。只清除临时测试卷自己的标记与空目录。正式业务 PVC 可以省略存储类，也可明确填写 `storageClassName: nfs-client`。
+
+- 本地配置的 CSI 挂载权限为 `0777`，供不同 UID 的容器写入。上级目录仅允许 root 访问。业务文件权限仍由应用管理。
+- 默认 `reclaimPolicy: Delete` 回收 PV 对象，`onDelete: archive` 把业务数据保留在 `archived-pvc-*`。归档与原数据共享一块盘，需要独立备份和容量管理。扩容更新申请值，不提供每个 PVC 的独立硬配额。
+- 若 `nfs` 阶段失败，先检查报告、`nfs.log`、`storageclass.json`、`findmnt`、`journalctl -u nfs-server`、`exportfs -v` 和 `kubectl get sc,pv,pvc -A`。已生成 XFS 但未挂载时，先核对 UUID 和 fstab，恢复正确挂载，再用 `setup-nfs --check-only` 和 `setup-nfs --verify-rw` 继续。不要重新首装或再次格式化。原始报告保留首次任务的实际结果。
+- 已有常驻共享或业务时，后续加 Worker 使用 `add-worker --basic`，跳过需要空闲 2049 端口的临时 NFS 流程。请先评估并按需放行新节点的私网地址和 TCP 2049，再验证新节点的卷挂载。当前单机配置不会自动扩大访问范围。
+
+#### 4　接入现成 NFS 共享
+
+仅当外部 NFSv4.1 服务已经可用时采用此方式。安装器检查 TCP 2049 和存储类，不改动外部主机。共享路径是否有实际读写权限需另验。
+
+```bash
+EXT=(--master-ip 192.168.7.10 --external-nfs --nfs-server-ip 192.168.7.30
+     --nfs-mount-path /exports/k8s --storage-class nfs-client)
+python3 -I -B -u "$ENTRY" setup-nfs "${EXT[@]}" --check-only &&
+  python3 -I -B -u "$ENTRY" setup-nfs "${EXT[@]}"
+```
+
+外部模式不能传入数据盘或格式化参数。用专用测试共享执行 [第 18 节](#p18) 的读写检查。该检查会创建并回收独立的临时存储类。
+
 <a id="p08"></a>
 
 ## 08　A　单机首装 · 验收单机，记下以后的扩容入口
 
-本次单机正式安装共 8 个阶段。没有 Worker，验收无须等待第二台主机，也不会临时创建别的节点。
+常规单机首装共 8 个阶段。选配常驻 NFS 或外部共享时共 9 个阶段。没有 Worker，验收无须等待第二台主机。
 
 ### A4　看正式报告和节点状态
 
@@ -354,9 +476,10 @@ helm list -A
 | 05 dependencies | 离线依赖模拟和四个 Chart 渲染。预检到这里后直接执行 cleanup。 |
 | 06 install | 控制面、组件安装及首轮网络请求，应为 6/6。 |
 | 07 verify | 复查同一集群、节点、组件、版本、K9s 只读节点及 Pod 视图、扩容密钥和隔离状态。 |
-| 08 cleanup | 保留工作目录。还要确认总结果通过，并查到出口恢复记录。 |
+| 08 nfs（选配） | 创建或复用 NFS 存储类。本地首次创建时自动完成真实读写与归档检查。 |
+| 08 或 09 cleanup | 保留工作目录。还要确认总结果通过，并查到出口恢复记录。 |
 
-> **通过标准**　必须同时满足命令成功、总状态 `**PASS**`、通过数 `8`，且仅一台 Ready 的 control-plane。单机检查 NFS CSI 驱动及注册。要验证真实存储读写，请按 [使用专用 NFS 共享](#p18)。
+> **通过标准**　命令成功，总状态 `**PASS**`，通过数为 `8`（仅底座）或 `9`（含存储），仅一台 Ready 的 control-plane。未选配共享时只检查 NFS CSI 驱动和注册。另有专用共享可按 [第 18 节](#p18) 检查读写。
 
 ### A5　保存维护入口，验证能再次使用
 
@@ -893,7 +1016,7 @@ kubectl top nodes
 | --- | --- |
 | 控制面和节点 | Kubernetes v1.33.6。verify 查 API、etcd、Ready、kubelet 服务端证书和系统组件，节点数应与实际相符。 |
 | Helm v3.21.0 | 四个 Release 为 deployed。Cilium 1.19.4 处理 Pod 网络，ingress-nginx Chart 4.15.1 处理入站流量。 |
-| 指标和存储 | metrics-server Chart 3.13.1 提供资源指标。csi-driver-nfs Chart 4.13.6 提供驱动，不会提供长期可用的业务 NFS Server。 |
+| 指标和存储 | metrics-server Chart 3.13.1 提供资源指标。csi-driver-nfs Chart 4.13.6 提供驱动。常驻 NFS Server 和默认存储类见 [单机存储](#rocky-nfs)。 |
 | K9s v0.60.0 | 首台 Master 上的终端管理程序，路径 /usr/local/bin/k9s。无需在 Worker 上找同名 Pod。 |
 
 ### 在终端打开 K9s
@@ -958,13 +1081,12 @@ cd "$HOME/sealos-media" &&
     k8s.py k8s.py.sha256 root@192.168.7.10:/opt/offline/
 ```
 
-**Master · 验证当前执行的单文件，必须看到两次 OK**
+**Master · 核对当前提交的入口摘要，并确认有新版子命令**
 
 ```bash
 cd /opt/offline &&
-SUM=5e7ab68a9472a21316666129fd30d9b7bc8b8187ba52e9eca18479d3584ffc00 &&
-printf '%s  k8s.py\n' "$SUM" | sha256sum -c - &&
-sha256sum -c k8s.py.sha256
+sha256sum -c k8s.py.sha256 &&
+python3 -I -B k8s.py setup-nfs --help
 ```
 
 ### 2　准备 SSH，联网预检
@@ -1409,12 +1531,13 @@ python3 -I -B -u <入口路径> <子命令> --参数名 <值> [可选开关]
 - `"$MASTER"` 表示取当前 Bash 窗口中名为 MASTER 的值。行尾的反斜线把多行接为一条命令，反斜线后不要加空格。`&&` 表示前一步成功后才继续。`[ ]` 表示说明中的可选项，实际命令不输入括号。
 - `--check-only`、`--plan` 等是开关，直接写名称。关闭时去掉开关，不要追加 false。`--master-ip` 等必须跟值，中间至少一个空格。
 
-### 14 个部署者命令
+### 15 个部署者命令
 
 | 命令 | 选它的条件 | 从哪里开始 |
 | --- | --- | --- |
 | `check` | 查本机或现有集群。带 --offline-dir 时只预检空机和分包。 | [单机预检](#p06) |
 | `install` | 配合 --offline-dir 用四包建立一台可扩容的 Master。 | [单机安装](#p07) |
+| `setup-nfs` | 在原 Master 补齐常驻 NFS、接入外部共享或复验本机存储类。 | [NFS 服务与存储类](#rocky-nfs) |
 | `fresh` | Master 和 Worker 都是空机。可先预检。 | [双机预检](#p10) |
 | `download` | 只在联网机获取并校验一个附件。 | [联网备料](#p19) |
 | `verify` | 检查已部署的集群，按需增加网络、K9s 和存储测试。 | [组件验收](#p18) |
@@ -1632,7 +1755,7 @@ python3 -I -B "$APP" verify --help
 
 ### 根据哪些版本编写
 
-- [项目首页](https://github.com/chenzhibin-246/sealos-k8s-addon)　·　[新版入口与校验文件](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0)　·　[单机和双机实现](https://github.com/chenzhibin-246/sealos-k8s-addon/blob/v1.9.0/scripts/fresh.py)
+- [项目首页](../README.md)　·　[当前入口](../k8s.py)　·　[入口校验文件](../k8s.py.sha256)　·　[单机和双机实现](../scripts/fresh.py)
 - [v1.9.0 四个分包](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0)　·　[本版安装清单与校验文件](https://github.com/chenzhibin-246/sealos-k8s-addon/tree/v1.9.0/releases/v1.9.0)　·　[历史完整包说明](https://github.com/chenzhibin-246/sealos-k8s-addon/blob/v1.7.0/README.md#单台新主机安装)
 - [OpenSSH 授权文件格式](https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE_FORMAT)　·　[Rocky 密钥](https://rockylinux.org/resources/gpg-key-info)　·　[Python 命令行参数](https://docs.python.org/3/using/cmdline.html)
 

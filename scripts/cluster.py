@@ -25,6 +25,7 @@ import host_probe
 import rejoin
 import profiles
 import k9s_tool
+import nfs_server
 import reset
 import offline as host
 import official
@@ -496,7 +497,20 @@ def install(ip, resume=False, check=False):
     host.files_to_send()
     k9s_tool.preflight()
     if not resume:
-        host.preflight(ip)
+        try:
+            host.preflight(ip)
+        except host.MissingRockyKey:
+            # Only the signed, pinned Rocky profile in a staged split kit is
+            # eligible. Never promote a key for an arbitrary legacy directory.
+            import linux_packages
+            import rocky
+            rpm, _ = linux_packages.PROFILES["rpm"]
+            if not (host.ENTRY and official.selected(BASE) and
+                    host.digest(host.DEPS / "SHA256SUMS") == official.addons()[rpm + "/SHA256SUMS"]):
+                raise
+            rocky.repair_key(check_only=check)
+            if not check:
+                host.rpm_packages(test=True)
         if check:
             print("预检完成，未安装或修改主机")
             return
@@ -770,10 +784,16 @@ def reset_or_reinstall(args):
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("check", "install", "resume", "verify", "install-k9s",
+    for name in ("check", "install", "setup-nfs", "resume", "verify", "install-k9s",
                  "add-master", "add-worker", "finish-add", "remove-worker", "reset", "reinstall"):
         sub = actions.add_parser(name, allow_abbrev=False)
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
+        if name in ("check", "install", "setup-nfs"):
+            nfs_server.arguments(sub)
+        if name == "setup-nfs":
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("--check-only", "--plan", action="store_true", help="只读核对当前单机和存储计划")
+            mode.add_argument("--verify-rw", action="store_true", help="对现有本机默认存储类复验动态 PVC 和归档")
         if name in ("check", "install"):
             sub.add_argument("--offline-dir", type=Path,
                              help="单机首装或预检，扫描四个本地分包和同名 .sha256。安装后保留任务目录中的 sealos-kit/")
@@ -822,6 +842,12 @@ def cli():
             sub.add_argument("--k9s-ui", action="store_true", help="核对只读 K9s 节点和系统 Pod 界面")
             sub.add_argument("--smoke", action="store_true", help="创建临时资源逐节点验证数据路径")
     args = parser.parse_args()
+    if args.action == "setup-nfs":
+        options = nfs_server.options(args, parser)
+        if args.external_nfs and args.verify_rw:
+            parser.error("外部共享请用 verify --nfs-server 和 --nfs-share 另行验收")
+        host.linux()
+        return nfs_server.setup(options, preview=args.check_only, verify_rw=args.verify_rw)
     if args.action == "verify":
         if args.test_nfs:
             if not args.worker_ip or args.nfs_server or args.nfs_share or args.smoke or args.k9s_ui:
@@ -841,6 +867,7 @@ def cli():
         if lifecycle.managed(args):
             return lifecycle.expand(args)
     if args.action in ("check", "install"):
+        storage = nfs_server.options(args, parser)
         if args.offline_dir is not None:
             if args.action == "check" and (args.worker_ip or args.before_reset):
                 parser.error("--offline-dir 仅用于首台空机，不能与 --worker-ip 或 --before-reset 同用")
@@ -848,7 +875,7 @@ def cli():
             # while launching the separate media workflow or its child commands.
             import fresh
             return fresh.single_master(args.master_ip, args.offline_dir, args.run_dir,
-                                       check_only=args.action == "check" or args.check_only)
+                                       check_only=args.action == "check" or args.check_only, storage=storage)
         if args.run_dir or (args.action == "install" and (args.check_only or args.isolate)):
             parser.error("单机 --run-dir、--check-only 和 --isolate 需要 --offline-dir。旧完整包预检请使用 check")
     host.linux()

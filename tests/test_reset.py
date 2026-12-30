@@ -118,6 +118,7 @@ class Lifecycle(unittest.TestCase):
         self.nodes = {IP: {"role": "master"}}
         self.journal = Path(ctx.enter_context(tempfile.TemporaryDirectory())) / "pending"
         ctx.enter_context(patch.object(reset, "JOURNAL", self.journal))
+        ctx.enter_context(patch.object(cluster.rejoin, "KEY", self.journal.parent / "test-key"))
         self.guard = ctx.enter_context(patch.object(cluster, "guard", return_value=(UID, self.nodes)))
         self.get = ctx.enter_context(patch.object(cluster, "get", return_value={"items": []}))
         self.execute = ctx.enter_context(patch.object(reset, "execute"))

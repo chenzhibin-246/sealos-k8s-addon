@@ -36,3 +36,19 @@ def select(kit, fingerprint):
         require(all(n == "HOST-OS.txt" or n.endswith(suffix) for n in files), "系统包格式不匹配")
     print("选用离线依赖", key, len(files) - 1, "个软件包", flush=True)
     return folder.parent, [str(Path("host-packages") / n) for n in files + ["SHA256SUMS"]]
+
+
+def set_primary(kit, fingerprint):
+    """Choose the local OS in a newly staged kit, before recording its manifest."""
+    root, _ = select(kit, fingerprint)
+    if root == kit:
+        return
+    primary = kit / "host-packages"
+    previous = (primary / "HOST-OS.txt").read_text()
+    select(kit, previous)
+    secondary = kit / "host-profiles" / profile(previous)
+    secondary.mkdir(mode=0o700)
+    primary.rename(secondary / "host-packages")
+    (root / "host-packages").rename(primary)
+    root.rmdir()
+    require(select(kit, previous)[0] == secondary, "备用系统依赖未保留")

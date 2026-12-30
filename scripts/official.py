@@ -405,13 +405,17 @@ def extract_addons(source, kit, *, explicit=None, strict=False):
             require(digest(target) == expected, f"组件 SHA256 错误 {name}，" + MEDIA_HELP)
 
 
-def stage_kit(kit, selection, companion, *, explicit=None, packages_dir=None, packages_sha256=None):
+def stage_kit(kit, selection, companion, *, explicit=None, packages_dir=None, packages_sha256=None,
+              primary=None):
     split = packages_dir is not None or companion.name in SPLIT
     extract_addons(companion, kit, explicit=explicit, strict=split)
     base = kit / BASE
     if split:
         default = linux_packages.ARCHIVE if companion.name.endswith(".tar.gz") else linux_packages.DIRECTORY
         stage_packages(packages_dir or companion.parent / default, kit, packages_sha256)
+        if primary:
+            import profiles
+            profiles.set_primary(kit, primary)
         (base / INSTALLER).write_bytes(host.resource(INSTALLER).encode())
     (base / CHECKER).write_bytes(host.resource(CHECKER).encode())
     (base / "SHA256SUMS").write_text(manifest(selection), encoding="ascii")

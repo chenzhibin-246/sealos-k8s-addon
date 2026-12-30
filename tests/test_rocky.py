@@ -101,6 +101,11 @@ class RockyKey(unittest.TestCase):
             self.assertEqual(query.args[1], "--dbpath")
             self.assertEqual(query.args[2].name, "vendor-only")
 
+    def test_read_only_preflight_simulates_all_signatures_without_system_import(self):
+        events = self.simulate_repair()
+        rocky.repair_key(check_only=True)
+        self.assertEqual(events, ["a.rpm", "b.rpm", "simulation"])
+
     def test_rpmdb_changed_during_simulation(self):
         events = self.simulate_repair()
         self.queries.side_effect = ["", "a 0:1", "b 0:1", "changed 0:1"]

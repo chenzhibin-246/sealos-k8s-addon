@@ -171,6 +171,15 @@ class Safety(unittest.TestCase):
         self.assertIn('--masters "$MASTER_IP"', text)
         self.assertNotIn("--single", text)
 
+    def test_standalone_verify_uses_embedded_images_without_adjacent_scripts(self):
+        checker = (ROOT / "scripts/check-single-node-host.sh").read_text()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(h, "CHECK", Path(tmp) / "absent"), \
+                patch.object(h, "EMBEDDED", {"check-single-node-host.sh": checker}):
+            self.assertIn(c.CONTROLLER, h.image_refs())
+            self.assertEqual(len(h.image_refs(digests=True)), 3)
+            h.CHECK.write_text("untrusted")
+            self.assertEqual(len(h.image_refs()), 12)
+
     def test_cilium_import_uses_chart_repositories_and_checks_cri(self):
         with patch.object(h, "CHECK", ROOT / "scripts/check-single-node-host.sh"):
             refs = h.image_refs(digests=True)
@@ -319,6 +328,25 @@ class Workflow(unittest.TestCase):
     def test_check_no_writes(self):
         c.install(IP, check=True)
         self.assertEqual(self.events, ["host-check", "clean_host", "files_to_send", "k9s-preflight", "preflight"])
+
+    def test_missing_rocky_key_requires_pinned_profile_and_real_install_for_import(self):
+        prefix = "host-profiles/rocky-9.0-x86_64/host-packages/SHA256SUMS"
+        with patch.object(h, "ENTRY", self.tmp / "k8s.py"), \
+                patch.object(c.official, "selected", return_value={"ref": c.K8S_IMAGE}), \
+                patch.object(c.official, "addons", return_value={prefix: "pin"}), \
+                patch.object(h, "digest", return_value="bad") as digest, \
+                patch.object(h, "preflight", side_effect=h.MissingRockyKey("missing")), \
+                patch("rocky.repair_key") as key, patch.object(h, "rpm_packages") as packages:
+            with self.assertRaises(h.MissingRockyKey):
+                c.install(IP)
+            key.assert_not_called()
+            digest.return_value = "pin"
+            c.install(IP, check=True)
+            key.assert_called_once_with(check_only=True)
+            packages.assert_not_called()
+            c.install(IP)
+            key.assert_called_with(check_only=False)
+            packages.assert_called_once_with(test=True)
 
     def test_unsuitable_host_cannot_install(self):
         self.probe.side_effect = RuntimeError("swap")
