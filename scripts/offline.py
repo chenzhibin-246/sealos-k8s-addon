@@ -606,8 +606,10 @@ def local_tls(adapt_dns=False):
 
 
 def image_refs(digests=False):
-    # Reuse the exact chart inventory in the pinned, checksum-verified v1 script.
-    images = CHECK.read_text().split("<<'EXPECTED_IMAGES'\n", 1)[1].split("\nEXPECTED_IMAGES")[0]
+    # A standalone setup-nfs/verify entry may not have a staged kit beside it.
+    # Use the same pinned checker as the builder, never unverified adjacent code.
+    checker = resource("check-single-node-host.sh") if EMBEDDED is not None else CHECK.read_text()
+    images = checker.split("<<'EXPECTED_IMAGES'\n", 1)[1].split("\nEXPECTED_IMAGES")[0]
     refs = {ref.split("@")[0] for ref in images.splitlines()}
     require(len(refs) == 12, "离线镜像清单异常")
     if digests:

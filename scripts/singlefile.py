@@ -11,7 +11,7 @@ SOURCE = Path(__file__).resolve().parent
 # Standard-library-only modules in dependency order. No sources read from the
 # customer's working directory, no zip extraction and no generated .py files.
 LIBS = ("offline", "linux_packages", "official", "rocky", "host_probe", "k9s_tool", "profiles", "access", "rejoin",
-        "reset_network", "reset", "storage_check", "cluster", "acceptance", "removal",
+        "reset_network", "reset", "storage_check", "nfs_disk", "nfs_server", "cluster", "acceptance", "removal",
         "split_release", "roundtrip", "fresh", "lifecycle")
 BUNDLED = tuple(name + ".py" for name in LIBS) + (
     "worker.py", "fetch-kit.py", "nfs-fixture.sh", "egress-check.sh",
@@ -30,6 +30,9 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
   新机单 Master    install        python3 k8s.py install --master-ip 192.168.7.10 --offline-dir /opt/offline
+  Rocky 单机存储   install        加 --data-disk /dev/vdb --nfs-mount-path /data/nfs-data/k8s_data --nfs-server-ip 192.168.7.10 --check-only
+  已有集群补存储   setup-nfs      python3 k8s.py setup-nfs --master-ip 192.168.7.10 --data-disk /dev/vdb --check-only
+  空盘格式化需要按预检提示显式确认序列号。已有共享使用 --external-nfs，不操作磁盘。
   新机双节点首装    fresh          python3 k8s.py fresh --help  （与单机共用四个分包，均可加 --check-only 仅预检）
   分包离线首装      fresh          分别指定 --sealos-tar、--k8s-tar 和 --addons-tar，或用 --offline-dir 自动扫描
   Linux 依赖包                     自动读取 linux-packages-amd64.tar.gz，可用 --packages-tar 或 --packages-dir 指定

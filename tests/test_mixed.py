@@ -245,7 +245,8 @@ class Removal(unittest.TestCase):
 
     def test_resume_never_runs_delete(self):
         import json
-        with tempfile.TemporaryDirectory() as folder, patch.object(r, "JOURNAL", Path(folder) / "job"):
+        with tempfile.TemporaryDirectory() as folder, patch.object(r, "JOURNAL", Path(folder) / "job"), \
+                patch.object(r, "STATE", Path(folder)), patch.object(c, "PENDING", Path(folder) / "add.pending"):
             job = {"uid": "u", "target": NODE, "master": FIRST, "remaining": {FIRST: "uid1"}}
             r.JOURNAL.write_text(json.dumps(job))
             with patch.object(r, "finish") as finish, patch.object(r, "run") as run:

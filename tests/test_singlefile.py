@@ -91,7 +91,9 @@ class Hosts(unittest.TestCase):
 
     def test_rejoin_refused_before_cordon_or_draining(self):
         target = {"name": "worker", "uid": "uid1"}
-        with patch.object(cluster, "guard", return_value=("uid", {})), \
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cluster, "guard", return_value=("uid", {})), \
+                patch.object(cluster, "PENDING", Path(tmp) / "add.pending"), \
+                patch.object(removal, "STATE", Path(tmp)), patch.object(removal, "JOURNAL", Path(tmp) / "job"), \
                 patch.object(removal, "check_target", return_value=target), \
                 patch.object(cluster, "check_host", side_effect=["ok", RuntimeError("cpu")]), \
                 patch.object(cluster, "kube") as k, patch.object(removal, "run") as run, \
@@ -122,7 +124,7 @@ class Standalone(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as cwd:
             entry = Path(folder)/"k8s.py"
             entry.write_bytes(self.script)
-            actions = ("check install resume verify install-k9s add-master add-worker "
+            actions = ("check install setup-nfs resume verify install-k9s add-master add-worker "
                        "finish-add remove-worker reset reinstall download roundtrip fresh _join").split()
             for action in [None] + actions:
                 with self.subTest(action=action):

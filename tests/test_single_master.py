@@ -133,11 +133,11 @@ class SingleMaster(unittest.TestCase):
                      "install": "HTTP 200 synthetic\n" * 6,
                      "verify": "K9s 只读终端已核对 nodes 1\nK9s 只读终端已核对 pods 10\n"}
 
-    def make_job(self, preview=False):
+    def make_job(self, preview=False, storage=None):
         run = self.root / ("check" if preview else "install")
         run.mkdir(mode=0o700)
         with patch.object(rt, "launch") as launch:
-            fresh.single_master(M, self.media, run, check_only=preview)
+            fresh.single_master(M, self.media, run, check_only=preview, storage=storage)
         a, workflow, order, title = launch.call_args.args
         job = workflow(a, rt.Report(run, a, order, title))
         job.guard = Mock()
@@ -264,13 +264,95 @@ class SingleMaster(unittest.TestCase):
 
     def test_wrong_platform_and_workspace_capacity_block_before_check(self):
         job = self.make_job()
-        self.os_info.return_value = "rocky\n9.0\nx86_64"
-        with self.assertRaisesRegex(RuntimeError, "Ubuntu"):
-            job.preflight()
+        for os_info in ("rocky\n9.1\nx86_64", "rocky\n9.0\naarch64", "ubuntu\n24.04\nx86_64"):
+            self.os_info.return_value = os_info
+            with self.assertRaisesRegex(RuntimeError, "Ubuntu.*Rocky"):
+                job.preflight()
         fresh.shutil.disk_usage.return_value.free = 1024
         with self.assertRaisesRegex(RuntimeError, "5 GiB"):
             job.preflight()
         job.command.assert_not_called()
+
+    def test_rocky_primary_and_ubuntu_secondary_match_the_recorded_manifest(self):
+        job = self.make_job()
+        self.os_info.return_value = "rocky\n9.0\nx86_64"
+        self.logs["master-check"] += "\nRPM 签名已核对 1 待安装 1\n离线依赖待处理 RPM x-1.noarch.rpm"
+        job.run()
+        self.assertEqual((job.kit / "host-packages/HOST-OS.txt").read_text(), linux.PROFILES["rpm"][1])
+        secondary = job.kit / "host-profiles/ubuntu-22.04-x86_64"
+        self.assertEqual(fresh.profiles.select(job.kit, linux.PROFILES["deb"][1])[0], secondary)
+        self.assertEqual(fresh.profiles.select(job.kit, self.os_info.return_value)[0], job.kit)
+        self.assertEqual(json.loads((job.root / "manifest.json").read_text()),
+                         {str(p.relative_to(job.kit)): host.digest(p) for p in job.kit.rglob("*") if p.is_file()})
+        self.assertEqual(job.report.data["details"]["Master 待处理依赖"], "RPM x-1.noarch.rpm")
+        self.assertEqual(job.report.data["result"], "PASS")
+        self.assertFalse((job.kit / "host-profiles/rocky-9.0-x86_64").exists())
+
+    def test_rocky_preview_accepts_only_independent_signature_proof(self):
+        job = self.make_job(True)
+        self.os_info.return_value = "rocky\n9.0\nx86_64"
+        self.logs["master-check"] += "\n独立验签通过\nNOKEY 350d275d，预检只使用临时 RPM 库\n离线依赖待处理 RPM 无"
+        job.run()
+        self.assertIn("临时", job.report.data["details"]["Rocky 公钥"])
+        self.assertFalse(job.kit.exists())
+        job = self.make_job()
+        self.logs["master-check"] = "预检完成，未安装或修改主机"
+        with self.assertRaisesRegex(RuntimeError, "签名"):
+            job.run()
+        self.assertNotIn("install", job.report.data["stages"])
+
+    def test_rocky_os_drift_blocks_before_mutation(self):
+        job = self.make_job()
+        self.os_info.side_effect = ["ubuntu\n22.04\nx86_64", "rocky\n9.0\nx86_64"]
+        with self.assertRaisesRegex(RuntimeError, "指纹变化"):
+            job.run()
+        self.assertEqual(job.guard.call_args_list, [call(M, "check")])
+
+    def test_rocky_nfs_on_verified_cluster(self):
+        self.os_info.return_value = "rocky\n9.0\nx86_64"
+        self.logs["master-check"] += "\nRPM 签名已核对 1 待安装 1"
+        self.logs["install"] += "已导入 Rocky 9 正式公钥，重新核验系统信任和依赖\n"
+        o = fresh.nfs_server.Options(M, M, Path("/data/tenant/nfs"), "/dev/vdb", "SN1", "teams")
+        device = Mock(path="/dev/vdb", size=100, serial="SN1")
+        with patch.object(fresh.nfs_server, "preflight", return_value=device) as pre, \
+                patch.object(fresh.nfs_server, "setup", return_value={"存储": "verified"}) as setup:
+            for preview in (True, False):
+                job = self.make_job(preview, storage=o)
+                job.run()
+                stages = list(job.report.data["stages"])
+                self.assertEqual(len(stages), 6 if preview else 9)
+                self.assertEqual(json.loads((job.root / "storageclass.json").read_text())["metadata"]["name"],
+                                 "teams")
+                if preview:
+                    setup.assert_not_called()
+                    pre.assert_called_once_with(o, preview=True, fresh=True)
+                    continue
+                self.assertEqual(stages[-3:], ["verify", "nfs", "cleanup"])
+                setup.assert_called_once_with(o, expected=device, cluster_uid="cluster-uid",
+                                              base=job.kit / official.BASE)
+                self.assertEqual(job.report.data["details"]["存储"], "verified")
+                self.assertIn("已导入", job.report.data["details"]["Rocky 公钥"])
+                self.assertEqual(job.guard.call_args_list[-1], call(M, "off"))
+
+    def test_disk_drift_stops_install_and_nfs_failure_preserves_kit(self):
+        o = fresh.nfs_server.Options(M, M, Path("/data/tenant/nfs"), "/dev/vdb", "SN1", "teams")
+        with patch.object(fresh.nfs_server, "preflight", side_effect=[Mock(), Mock()]), \
+                patch.object(fresh.nfs_server, "setup") as setup:
+            job = self.make_job(storage=o)
+            with self.assertRaisesRegex(RuntimeError, "数据盘"):
+                job.run()
+            self.assertEqual(job.command.call_count, 1)
+            setup.assert_not_called()
+            job.root.rename(self.root / "changed")
+        with patch.object(fresh.nfs_server, "preflight", return_value=Mock()), \
+                patch.object(fresh.nfs_server, "setup", side_effect=RuntimeError("mount failed")):
+            job = self.make_job(storage=o)
+            with self.assertRaisesRegex(RuntimeError, "setup-nfs"):
+                job.run()
+            self.assertEqual(job.report.data["stages"]["verify"]["result"], "PASS")
+            self.assertEqual(job.report.data["stages"]["nfs"]["result"], "FAIL")
+            self.assertEqual(job.guard.call_args_list[-1], call(M, "off"))
+            self.assertTrue((job.kit / "k8s.py").is_file())
 
     def test_changed_staged_entry_is_never_executed(self):
         job = self.make_job()

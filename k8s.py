@@ -11,6 +11,9 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
   新机单 Master    install        python3 k8s.py install --master-ip 192.168.7.10 --offline-dir /opt/offline
+  Rocky 单机存储   install        加 --data-disk /dev/vdb --nfs-mount-path /data/nfs-data/k8s_data --nfs-server-ip 192.168.7.10 --check-only
+  已有集群补存储   setup-nfs      python3 k8s.py setup-nfs --master-ip 192.168.7.10 --data-disk /dev/vdb --check-only
+  空盘格式化需要按预检提示显式确认序列号。已有共享使用 --external-nfs，不操作磁盘。
   新机双节点首装    fresh          python3 k8s.py fresh --help  （与单机共用四个分包，均可加 --check-only 仅预检）
   分包离线首装      fresh          分别指定 --sealos-tar、--k8s-tar 和 --addons-tar，或用 --offline-dir 自动扫描
   Linux 依赖包                     自动读取 linux-packages-amd64.tar.gz，可用 --packages-tar 或 --packages-dir 指定
@@ -34,7 +37,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 查看参数    python3 k8s.py <命令> --help
 """
 
-LIBRARIES = ('offline', 'linux_packages', 'official', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'cluster', 'acceptance', 'removal', 'split_release', 'roundtrip', 'fresh', 'lifecycle')
+LIBRARIES = ('offline', 'linux_packages', 'official', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'nfs_disk', 'nfs_server', 'cluster', 'acceptance', 'removal', 'split_release', 'roundtrip', 'fresh', 'lifecycle')
 FILES = {
     'offline.py': r'''"""共享的离线节点操作。只在本机执行，由 cluster.py 协调。"""
 import argparse
@@ -644,8 +647,10 @@ def local_tls(adapt_dns=False):
 
 
 def image_refs(digests=False):
-    # Reuse the exact chart inventory in the pinned, checksum-verified v1 script.
-    images = CHECK.read_text().split("<<'EXPECTED_IMAGES'\n", 1)[1].split("\nEXPECTED_IMAGES")[0]
+    # A standalone setup-nfs/verify entry may not have a staged kit beside it.
+    # Use the same pinned checker as the builder, never unverified adjacent code.
+    checker = resource("check-single-node-host.sh") if EMBEDDED is not None else CHECK.read_text()
+    images = checker.split("<<'EXPECTED_IMAGES'\n", 1)[1].split("\nEXPECTED_IMAGES")[0]
     refs = {ref.split("@")[0] for ref in images.splitlines()}
     require(len(refs) == 12, "离线镜像清单异常")
     if digests:
@@ -1296,13 +1301,17 @@ def extract_addons(source, kit, *, explicit=None, strict=False):
             require(digest(target) == expected, f"组件 SHA256 错误 {name}，" + MEDIA_HELP)
 
 
-def stage_kit(kit, selection, companion, *, explicit=None, packages_dir=None, packages_sha256=None):
+def stage_kit(kit, selection, companion, *, explicit=None, packages_dir=None, packages_sha256=None,
+              primary=None):
     split = packages_dir is not None or companion.name in SPLIT
     extract_addons(companion, kit, explicit=explicit, strict=split)
     base = kit / BASE
     if split:
         default = linux_packages.ARCHIVE if companion.name.endswith(".tar.gz") else linux_packages.DIRECTORY
         stage_packages(packages_dir or companion.parent / default, kit, packages_sha256)
+        if primary:
+            import profiles
+            profiles.set_primary(kit, primary)
         (base / INSTALLER).write_bytes(host.resource(INSTALLER).encode())
     (base / CHECKER).write_bytes(host.resource(CHECKER).encode())
     (base / "SHA256SUMS").write_text(manifest(selection), encoding="ascii")
@@ -1341,7 +1350,7 @@ def render_charts(helm, bundle, version):
         except (OSError, sp.SubprocessError) as exc:
             raise RuntimeError(f"{name} 无法按 {version} 渲染，请核对版本、组件包和临时目录执行权限") from exc
 ''',
-    'rocky.py': r'''"""Offline repair for a missing Rocky 9 release key, only during fresh provisioning."""
+    'rocky.py': r'''"""Offline verification and optional repair of the Rocky 9 release key on fresh hosts."""
 from contextlib import closing
 from pathlib import Path
 import shutil
@@ -1393,7 +1402,7 @@ def test_inventory(folder, candidate, pending, snapshot):
         run("rpm", "--dbpath", mirror, "--test", "-i", *pending)
 
 
-def repair_key():
+def repair_key(*, check_only=False):
     require(read("sh", "-ec", '. /etc/os-release; printf "%s %s" "$ID" "$VERSION_ID"') == "rocky 9.0"
             and (host.DEPS / "HOST-OS.txt").read_text().splitlines() == ["rocky", "9.0", "x86_64"],
             "仅允许修复匹配的 Rocky 9.0 x86_64 新机")
@@ -1419,6 +1428,10 @@ def repair_key():
         test_inventory(root, candidate, pending, installed)
         require(installed == host.rpm_inventory(), "系统软件包清单变化，请停止其他事务后重试")
         print("Rocky 9 正式公钥", FINGERPRINT, "独立验签通过", len(packages), "个 RPM，事务预演成功", flush=True)
+        if check_only:
+            print("离线依赖待处理 RPM", ", ".join(p.name for p in pending) or "无", flush=True)
+            print("NOKEY 350d275d，预检只使用临时 RPM 库，正式安装复验后才导入系统自带公钥", flush=True)
+            return
         run("rpmkeys", "--import", candidate)
         print("已导入 Rocky 9 正式公钥，重新核验系统信任和依赖", flush=True)
 ''',
@@ -1768,6 +1781,22 @@ def select(kit, fingerprint):
         require(all(n == "HOST-OS.txt" or n.endswith(suffix) for n in files), "系统包格式不匹配")
     print("选用离线依赖", key, len(files) - 1, "个软件包", flush=True)
     return folder.parent, [str(Path("host-packages") / n) for n in files + ["SHA256SUMS"]]
+
+
+def set_primary(kit, fingerprint):
+    """Choose the local OS in a newly staged kit, before recording its manifest."""
+    root, _ = select(kit, fingerprint)
+    if root == kit:
+        return
+    primary = kit / "host-packages"
+    previous = (primary / "HOST-OS.txt").read_text()
+    select(kit, previous)
+    secondary = kit / "host-profiles" / profile(previous)
+    secondary.mkdir(mode=0o700)
+    primary.rename(secondary / "host-packages")
+    (root / "host-packages").rename(primary)
+    root.rmdir()
+    require(select(kit, previous)[0] == secondary, "备用系统依赖未保留")
 ''',
     'access.py': r'''"""Optional first contact using an independently verified SSH host fingerprint."""
 import re
@@ -2684,16 +2713,39 @@ def pending(ip, expected, preview):
 ''',
     'storage_check.py': r'''"""Opt-in NFS CSI dynamic provisioning and remount check."""
 from contextlib import ExitStack
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import hashlib
 import json
+import os
 import re
 import secrets
+import stat
 
 from offline import ipv4, read, require
 
 
-def test(master, nodes, server, share, image, config):
+def check_marker(share, directory, marker, *, cleanup=False):
+    """Only touch the single file created by this proof on the mounted disk."""
+    root = Path(share)
+    require(root.is_mount() and root.resolve() == root and
+            re.fullmatch(r"(?:archived-)?pvc-[0-9a-f-]{36}", directory), "测试目录或挂载点异常")
+    folder = os.open(root / directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require(os.fstat(folder).st_dev == root.stat().st_dev and os.listdir(folder) == ["test"],
+                "测试卷目录包含意外内容，拒绝清理")
+        fd = os.open("test", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                    f.read(128) == (marker + "\n").encode(), "数据盘上的测试标记不匹配")
+        if cleanup:
+            os.unlink("test", dir_fd=folder)
+            os.rmdir(root / directory)
+    finally:
+        os.close(folder)
+
+
+def test(master, nodes, server, share, image, config, *, permanent=None):
     if server != "127.0.0.1":
         ipv4(server)
     require(re.fullmatch(r"/[A-Za-z0-9._/-]*", share) and ".." not in PurePosixPath(share).parts,
@@ -2715,13 +2767,14 @@ def test(master, nodes, server, share, image, config):
         return k("-n", ns, *args)
 
     def use(name, node, cmd):
+        user = (10001 if name == "writer" else 10002) if permanent else 65534
         create({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": ns},
                 "spec": {"nodeSelector": {"kubernetes.io/hostname": node},
                          "tolerations": [{"key": "node-role.kubernetes.io/control-plane",
                                           "operator": "Exists", "effect": "NoSchedule"}],
                          "automountServiceAccountToken": False, "restartPolicy": "Never",
                          "terminationGracePeriodSeconds": 10,
-                         "securityContext": {"runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534},
+                         "securityContext": {"runAsNonRoot": True, "runAsUser": user, "runAsGroup": user},
                          "containers": [{"name": "check", "image": image, "imagePullPolicy": "Never",
                                          "command": ["sh", "-ec", cmd],
                                          "volumeMounts": [{"name": "storage", "mountPath": "/proof"}]}],
@@ -2749,29 +2802,543 @@ def test(master, nodes, server, share, image, config):
     with ExitStack() as cleanup:
         k("create", "namespace", ns)
         cleanup.callback(delete, "namespace", ns)
-        create({"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": ns},
-                "provisioner": "nfs.csi.k8s.io", "parameters": {"server": server, "share": share},
-                "mountOptions": ["nfsvers=4.1", "proto=tcp"], "reclaimPolicy": "Delete",
-                "volumeBindingMode": "Immediate"})
-        cleanup.callback(delete, "storageclass", ns)
+        if not permanent:
+            create({"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": ns},
+                    "provisioner": "nfs.csi.k8s.io", "parameters": {"server": server, "share": share},
+                    "mountOptions": ["nfsvers=4.1", "proto=tcp"], "reclaimPolicy": "Delete",
+                    "volumeBindingMode": "Immediate"})
+            cleanup.callback(delete, "storageclass", ns)
+        # Deliberately omit storageClassName to exercise admission defaulting.
+        choose = {} if permanent else {"storageClassName": ns}
         create({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
                 "metadata": {"namespace": ns, "name": "proof"},
-                "spec": {"storageClassName": ns, "accessModes": ["ReadWriteMany"],
+                "spec": {**choose, "accessModes": ["ReadWriteMany"],
                          "resources": {"requests": {"storage": "32Mi"}}}})
         try:
             local("wait", "--for=jsonpath={.status.phase}=Bound", "pvc/proof", "--timeout=150s")
             volume = local("get", "pvc", "proof", "-o", "jsonpath={.spec.volumeName}")
-            require(volume and k("get", "pv", volume, "-o", "jsonpath={.spec.storageClassName}") == ns,
+            require(volume and k("get", "pv", volume, "-o", "jsonpath={.spec.storageClassName}") == (permanent or ns),
                     "PV 不属于本次测试")
+            if permanent:
+                uid = local("get", "pvc", "proof", "-o", "jsonpath={.metadata.uid}")
+                pv = json.loads(k("get", "pv", volume, "-o", "json"))["spec"]
+                attrs = pv["csi"]["volumeAttributes"]
+                require(volume == "pvc-" + uid and pv["claimRef"]["uid"] == uid
+                        and pv["csi"]["driver"] == "nfs.csi.k8s.io" and attrs["server"] == server
+                        and attrs["share"] == share and attrs["onDelete"] == "archive",
+                        "默认测试卷身份、共享或归档策略异常")
             print("NFS CSI Bound", volume)
-            use("writer", nodes[master]["name"], f"echo {marker} >/proof/test; sync; cat /proof/test")
+            use("writer", nodes[master]["name"], f"umask 022; echo {marker} >/proof/test; sync; cat /proof/test")
             for index, node in enumerate(readers):
                 use(f"reader-{index}", node, "cat /proof/test")
+            if permanent:
+                check_marker(share, volume, marker)
         finally:
             local("delete", "pvc", "proof", "--ignore-not-found", "--timeout=120s")
         if k("get", "pv", volume, "--ignore-not-found", "-o", "name"):
             k("wait", "--for=delete", "pv/" + volume, "--timeout=120s")
+        if permanent:
+            check_marker(share, "archived-" + volume, marker, cleanup=True)
+            print("NFS CSI 默认存储类、数据盘落点和归档已核对，已回收本次测试目录", permanent)
     print("NFS CSI 动态供给、重新挂载和回收通过", ns)
+''',
+    'nfs_disk.py': r'''"""Guarded local XFS data disk for a single-node NFS export."""
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess as sp
+import tempfile
+
+from offline import read, require, run
+
+FSTAB = Path("/etc/fstab")
+DEVICE = r"/dev/(?:disk/by-id/)?[A-Za-z0-9][A-Za-z0-9_.:+-]*"
+UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+SERIAL = r"[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}"
+
+
+@dataclass(frozen=True)
+class Disk:
+    path: Path
+    number: str
+    serial: str
+    size: int
+    uuid: str
+
+
+def trusted(path):
+    """Never follow a link or let an unprivileged parent redirect a root write."""
+    for item in reversed((path, *path.parents)):
+        if not os.path.lexists(item):
+            continue
+        info = item.lstat()
+        require(info.st_uid == 0 and not info.st_mode & 0o022 and
+                (stat.S_ISDIR(info.st_mode) or
+                 (item == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)),
+                f"路径含链接、非 root 属主或权限不安全 {item}")
+
+
+def contents(path):
+    trusted(path)
+    if not path.exists():
+        return None
+    require(path.is_file(), f"不是常规文件 {path}")
+    return path.read_text()
+
+
+def write_config(path, before, after):
+    """Only add a new file or atomically update the exact file we inspected."""
+    require(contents(path) == before, f"配置已变化，停止写入 {path}")
+    if before == after:
+        return
+    path.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+    trusted(path.parent)
+    if before is None:
+        with path.open("x") as dst:
+            dst.write(after)
+        path.chmod(0o644)
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".before-sealos-",
+                                     delete=False) as backup:
+        backup.write(before.encode())
+    print("原配置备份", backup.name, flush=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as dst:
+        tmp = Path(dst.name)
+    try:
+        tmp.write_text(after)
+        shutil.copystat(path, tmp)
+        require(contents(path) == before, f"配置已变化，停止写入 {path}")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def validate_path(value, *, external=False):
+    require((value == "/" and external) or
+            re.fullmatch(r"(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", value),
+            "NFS 路径必须为规范的绝对路径，不能包含空格、..、转义或特殊字符")
+    path = Path(value)
+    if not external:
+        require(len(path.parts) >= 3 and path.parts[1] not in
+                {"bin", "boot", "dev", "etc", "home", "lib", "lib64", "proc", "root",
+                 "run", "sbin", "sys", "tmp", "usr", "var"} and
+                not str(path).startswith(("/opt/sealos", "/opt/containerd", "/opt/cni")),
+                "挂载点必须为独立的数据目录，如 /data/nfs-data/k8s_data")
+    return path
+
+
+def device_path(value):
+    require(re.fullmatch(DEVICE, value),
+            "数据盘请指定 /dev/ 下的独立整盘或 /dev/disk/by-id/ 稳定路径")
+    path = Path(value)
+    if not value.startswith("/dev/disk/by-id/"):
+        require(not path.is_symlink(), "只允许 /dev/disk/by-id/ 下的设备链接")
+    resolved = path.resolve(strict=True)
+    require(resolved.parent == Path("/dev"), "数据盘链接未指向 /dev 下的设备")
+    return resolved
+
+
+def inspect_device(path):
+    require(path.is_block_device(), f"不是块设备 {path}")
+    data = json.loads(read("lsblk", "--json", "--bytes", "--paths", "--output",
+                           "NAME,TYPE,MAJ:MIN,SIZE,RO,SERIAL,WWN,FSTYPE,UUID,MOUNTPOINT", path))
+    items = data["blockdevices"]
+    require(len(items) == 1, "无法唯一定位数据盘")
+    dev = items[0]
+    number = path.stat().st_rdev
+    require(dev["name"] == str(path) and dev["type"] == "disk" and not dev.get("children")
+            and dev["ro"] in (False, 0, "0") and int(dev["size"]) > 0
+            and dev["maj:min"] == f"{os.major(number)}:{os.minor(number)}",
+            "数据盘必须是可写整盘，不得有分区、LVM、RAID 或其他下级设备")
+    holders = Path("/sys/dev/block") / dev["maj:min"] / "holders"
+    require(not any(holders.iterdir()), "数据盘正在被其他块设备占用")
+    serial = (dev["serial"] or dev["wwn"] or "").strip()
+    require(re.fullmatch(SERIAL, serial), "无法可靠识别磁盘序列号或 WWN")
+    return dev, Disk(path, dev["maj:min"], serial, int(dev["size"]), dev["uuid"] or "")
+
+
+def check_blank(disk):
+    # A failed probe is not evidence of an empty disk. No wipe or force flags.
+    sigs = read("wipefs", "--no-act", "--noheadings", "--output", "TYPE", disk.path)
+    probe = sp.run(["blkid", "-p", disk.path], capture_output=True, timeout=30)
+    require(not sigs and probe.returncode == 2 and not probe.stdout and not probe.stderr,
+            "磁盘含签名或无法确认空盘，拒绝格式化")
+    busy = sp.run(["fuser", "-s", disk.path], capture_output=True, timeout=30)
+    require(busy.returncode == 1 and not busy.stderr, "数据盘正在被进程使用或无法确认占用状态")
+    fd = os.open(disk.path, os.O_RDONLY | os.O_EXCL | os.O_NOFOLLOW)
+    try:
+        number = os.fstat(fd).st_rdev
+        require(disk.number == f"{os.major(number)}:{os.minor(number)}", "数据盘设备号变化")
+        # Also catch raw data without a recognizable filesystem signature.
+        block = 1024 * 1024
+        last = disk.size - block
+        require(last >= 0, "数据盘过小")
+        zeros = bytes(block)
+        for i in range(65):
+            offset = (last * i // 64) & ~4095
+            require(os.pread(fd, block, offset) == zeros,
+                    "空盘抽样包含非零数据，拒绝格式化")
+    finally:
+        os.close(fd)
+
+
+def check_fstab(text, disk, target):
+    require(text is not None, "缺少 /etc/fstab")
+    matched = False
+    for line in text.splitlines():
+        fields = line.partition("#")[0].split()
+        if not fields:
+            continue
+        require(len(fields) >= 3, "无法解析 /etc/fstab")
+        source, mount, kind = fields[:3]
+        same_disk = ((source.startswith("/dev/") and Path(source).resolve() == disk.path)
+                     or (disk.uuid and source.lower() == "uuid=" + disk.uuid))
+        if mount == str(target) or same_disk:
+            require(disk.uuid and not matched and mount == str(target)
+                    and source == "UUID=" + disk.uuid and kind == "xfs"
+                    and len(fields) >= 4 and not {"noauto", "ro", "bind", "rbind"}.intersection(fields[3].split(",")),
+                    f"已有 fstab 记录与盘或挂载点冲突 {target}")
+            matched = True
+        require(target not in Path(mount).parents, f"挂载点下已有 fstab 挂载 {mount}")
+    return matched
+
+
+def inspect(options, *, preview=False):
+    target = options.path
+    trusted(target.parent)
+    require(not target.parent.exists() or (target.parent.is_dir() and
+            not target.parent.stat().st_mode & 0o077),
+            f"请使用独立的私有父目录 {target.parent}（可不存在，已存在时需 root 0700）")
+    require(not os.path.lexists(target) or (not target.is_symlink() and target.is_dir()),
+            f"挂载点不是常规目录 {target}")
+    dev, disk = inspect_device(device_path(options.device))
+    if options.confirm:
+        require(options.confirm == disk.serial, "确认序列号与数据盘不匹配")
+    rows = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    mounts = [r[4] for r in rows if r[2] == disk.number]
+    require(not any(target in Path(r[4]).parents or
+                    (r[4] == str(target) and r[2] != disk.number) for r in rows),
+            "目标路径已有其他挂载")
+    require(not any(Path(row.split()[0]).resolve() == disk.path
+                    for row in Path("/proc/swaps").read_text().splitlines()[1:] if row.strip()),
+            "数据盘正在用于 swap")
+    fstab = contents(FSTAB)
+    configured = check_fstab(fstab, disk, target)
+    print("NFS 数据盘", disk.path, disk.size, "字节，序列号", disk.serial, "挂载点", target, flush=True)
+    if disk.uuid or dev["fstype"] or mounts or dev["mountpoint"]:
+        require(dev["fstype"] == "xfs" and re.fullmatch(UUID, disk.uuid) and configured
+                and mounts == [str(target)] and target.is_mount()
+                and read("findmnt", "-nr", "-M", target, "-o", "UUID") == disk.uuid,
+                "已有文件系统或挂载。只复用按 UUID 持久挂在指定路径的 XFS，绝不重新格式化")
+        return disk, fstab
+    require(not target.exists() or not any(target.iterdir()), "目标目录非空，禁止覆盖")
+    require(shutil.which("mkfs.xfs") and shutil.which("fuser"), "请先安装系统 xfsprogs 和 psmisc")
+    check_blank(disk)
+    run("mkfs.xfs", "-N", "-L", "k8s_nfs", disk.path, stdout=sp.DEVNULL)
+    print("无签名，抽样为空。确认数据可清除后才传 --format-empty-disk", disk.serial, flush=True)
+    require(preview or options.confirm == disk.serial, "新盘需 --format-empty-disk 并填写预检显示的序列号")
+    return disk, fstab
+
+
+def mount(options, expected):
+    disk, before = inspect(options)
+    require(disk == expected, "数据盘与预检时不一致，停止安装")
+    if disk.uuid:
+        print("复用已挂载数据盘", disk.uuid, flush=True)
+        return disk.uuid
+    require(options.confirm == disk.serial, "格式化前再次确认磁盘序列号失败")
+    target = options.path
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    trusted(target.parent)
+    if not target.exists():
+        target.mkdir(mode=0o000)
+    # Keep the final identity check next to mkfs. Never pass a link or a force option.
+    require(inspect_device(device_path(options.device))[1] == disk, "格式化前数据盘身份已变化")
+    run("mkfs.xfs", "-L", "k8s_nfs", disk.path)
+    run("udevadm", "settle", "--timeout=30")
+    uuid = read("blkid", "-s", "UUID", "-o", "value", disk.path)
+    require(re.fullmatch(UUID, uuid) and read("blkid", "-s", "TYPE", "-o", "value", disk.path) == "xfs",
+            "创建 XFS 后读取 UUID 失败，停止操作，禁止再次格式化")
+    line = f"UUID={uuid} {target} xfs defaults,nofail,nodev,nosuid,x-systemd.device-timeout=60s 0 0\n"
+    updated = before + ("" if before.endswith("\n") else "\n") + line
+    with tempfile.NamedTemporaryFile(mode="w") as candidate:
+        candidate.write(updated)
+        candidate.flush()
+        run("findmnt", "--verify", "--tab-file", candidate.name)
+    write_config(FSTAB, before, updated)
+    run("systemctl", "daemon-reload")
+    run("mount", target)
+    require(read("findmnt", "-nr", "-M", target, "-o", "UUID") == uuid and
+            target.stat().st_dev == disk.path.stat().st_rdev, "挂载设备核验失败")
+    os.chown(target, 65534, 65534)
+    target.chmod(0o711)
+    return uuid
+''',
+    'nfs_server.py': r'''"""Optional permanent NFSv4 server and default NFS CSI class. No network package downloads."""
+from contextlib import nullcontext
+from dataclasses import dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess as sp
+from typing import Optional
+
+import nfs_disk as disk
+import offline as host
+import storage_check
+from offline import read, require, run
+
+DEFAULT = "storageclass.kubernetes.io/is-default-class"
+DRIVER = "nfs.csi.k8s.io"
+SHARE = "/data/nfs-data/k8s_data"
+EXPORT = Path("/etc/exports.d/k8s-data.exports")
+CONF = Path("/etc/nfs.conf")
+OVERRIDE = Path("/etc/nfs.conf.d/90-k8s-server.conf")
+MOUNTD = Path("/etc/systemd/system/nfs-mountd.service.d/20-k8s-v4-only.conf")
+UNIT = Path("/etc/systemd/system/nfs-server.service.d/20-k8s-disk.conf")
+
+
+@dataclass(frozen=True)
+class Options:
+    master: str
+    server: str
+    path: Path
+    device: Optional[str]
+    confirm: Optional[str]
+    name: str
+
+
+def arguments(parser):
+    group = parser.add_argument_group("常驻 NFS（可选，默认不操作数据盘或存储类）")
+    group.add_argument("--data-disk", help="本机独立整盘，如 /dev/vdb 或 /dev/disk/by-id/…")
+    group.add_argument("--nfs-mount-path", "--mount-path", help="本地挂载和导出路径，默认 " + SHARE)
+    group.add_argument("--nfs-server-ip", "--nfs-server", type=host.ipv4,
+                       help="NFS 私网 IPv4，本机部署默认使用 --master-ip")
+    group.add_argument("--format-empty-disk", metavar="SERIAL", help="仅新盘需要，填写只读预检显示的序列号")
+    group.add_argument("--storage-class", help="默认存储类名称，默认 nfs-client，不覆盖已有默认类")
+    group.add_argument("--external-nfs", action="store_true", help="已有 NFSv4 共享，仅配置存储类，不操作磁盘或服务")
+
+
+def options(a, parser):
+    params = (a.data_disk, a.nfs_mount_path, a.nfs_server_ip, a.storage_class, a.format_empty_disk)
+    if "" in params:
+        parser.error("NFS 参数不能为空")
+    if not a.external_nfs and all(v is None for v in params):
+        if a.action == "setup-nfs":
+            parser.error("请提供 --data-disk 或 --external-nfs")
+        return None
+    if a.action != "setup-nfs" and not a.offline_dir:
+        parser.error("单机安装或预检需 --offline-dir，已有集群请用 setup-nfs")
+    if a.external_nfs:
+        if a.data_disk or a.format_empty_disk or not a.nfs_server_ip or not a.nfs_mount_path:
+            parser.error("--external-nfs 仅指定 --nfs-server-ip 和 --nfs-mount-path，不接受磁盘参数")
+    elif not a.data_disk:
+        parser.error("本机常驻 NFS 需要 --data-disk，已有外部共享请用 --external-nfs")
+    if a.data_disk and not re.fullmatch(disk.DEVICE, a.data_disk):
+        parser.error("数据盘必须是 /dev/ 下的整盘或 /dev/disk/by-id/ 稳定路径")
+    if a.format_empty_disk is not None and not re.fullmatch(disk.SERIAL, a.format_empty_disk):
+        parser.error("--format-empty-disk 必须是预检显示的序列号")
+    name = a.storage_class or "nfs-client"
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
+        parser.error("存储类名须为 1 到 63 个小写字母、数字或中划线，首尾不能为中划线")
+    path = disk.validate_path(a.nfs_mount_path or SHARE, external=a.external_nfs)
+    return Options(a.master_ip, a.nfs_server_ip or a.master_ip, path, a.data_disk, a.format_empty_disk, name)
+
+
+def storage_class(o):
+    params = {"server": o.server, "share": str(o.path), "onDelete": "archive"}
+    if o.device:
+        # The managed local export has a root-private parent. Never chmod an external share.
+        params["mountPermissions"] = "0777"
+    return {"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass",
+            "metadata": {"name": o.name, "annotations": {DEFAULT: "true"}},
+            "provisioner": DRIVER, "parameters": params, "reclaimPolicy": "Delete",
+            "volumeBindingMode": "Immediate", "allowVolumeExpansion": True,
+            "mountOptions": ["nfsvers=4.1", "proto=tcp", "hard", "nosuid", "nodev"]}
+
+
+def class_exists(o):
+    import cluster as c
+    expected = storage_class(o)
+    found = False
+    for item in c.get("storageclasses")["items"]:
+        meta = item["metadata"]
+        annotations = meta.get("annotations") or {}
+        name = meta["name"]
+        if name == o.name:
+            require(not meta.get("deletionTimestamp") and annotations.get(DEFAULT) == "true" and
+                    all(item.get(k) == v for k, v in expected.items()
+                        if k not in ("metadata", "apiVersion", "kind")),
+                    f"同名存储类 {name} 与目标配置不同，拒绝覆盖")
+            found = True
+        elif any(annotations.get(key) == "true" for key in
+                 (DEFAULT, "storageclass.beta.kubernetes.io/is-default-class")):
+            raise RuntimeError(f"已有其他默认存储类 {name}，拒绝更改")
+    if not found:
+        claims = c.get("pvc", "-A")["items"]
+        require(not any(p["spec"].get("storageClassName") in (None, o.name) and
+                        not p["spec"].get("volumeName") for p in claims),
+                "存在可能被新存储类接管的未绑定 PVC，请先处理")
+        c.kube("create", "--dry-run=server", "-f", "-", input=json.dumps(expected))
+    return found
+
+
+def client_ip(o):
+    # A local secondary IP can be both the destination and the source of
+    # hostNetwork CSI mounts. Only authorize the route's actual local source.
+    route = read("ip", "-4", "route", "get", o.server).split()
+    require("src" in route and route.index("src") + 1 < len(route), "无法确认 NFS 本地路由")
+    source = route[route.index("src") + 1]
+    require(route[0] == "local" and source in (o.master, o.server), "NFS 路由来源不属于此节点")
+    return source
+
+
+def config(o, uuid):
+    unit = read("systemd-escape", "--path", "--suffix=mount", o.path)
+    return {
+        EXPORT: f"{o.path} {client_ip(o)}(rw,sync,secure,root_squash,no_subtree_check,mountpoint)\n",
+        OVERRIDE: f"[nfsd]\nhost={o.server}\ntcp=y\nudp=n\nvers3=n\nvers4=y\nvers4.1=y\nvers4.2=y\n",
+        MOUNTD: "[Service]\nExecStart=\nExecStart=/usr/sbin/rpc.mountd --no-tcp --no-udp\n",
+        UNIT: (f"[Unit]\nRequiresMountsFor={o.path}\nBindsTo={unit}\nAfter={unit}\n"
+               f"ConditionPathIsMountPoint={o.path}\n\n[Service]\n"
+               f"ExecCondition=/usr/bin/findmnt --noheadings --mountpoint {o.path} "
+               f"--source UUID={uuid} --types xfs\n"),
+    }
+
+
+def check_config(o, uuid):
+    """Refuse to migrate an unrelated export, service or configuration."""
+    for path in (Path("/etc/exports"), *EXPORT.parent.glob("*.exports")):
+        if path != EXPORT:
+            require(not any(line.partition("#")[0].strip() for line in (disk.contents(path) or "").splitlines()),
+                    f"已有其他共享配置 {path}，拒绝修改 NFS 服务")
+    disk.contents(CONF)
+    files = config(o, uuid)
+    for path, expected in files.items():
+        require(disk.contents(path) in (None, expected), f"已有不同配置 {path}，拒绝覆盖")
+    state = sp.run(["systemctl", "is-active", "nfs-server"], capture_output=True, text=True, timeout=15)
+    require((state.returncode, state.stdout.strip()) in
+            {(0, "active"), (3, "inactive"), (3, "unknown"), (4, "inactive"), (4, "unknown")},
+            "无法确认 NFS 服务状态或已有异常服务")
+    active = state.stdout.strip() == "active"
+    listeners = read("ss", "-Hlnut", "( sport = :2049 )").splitlines()
+    if active or listeners:
+        require(active and uuid and all(disk.contents(p) == v for p, v in files.items()),
+                "已有其他 NFS 服务或 2049 端口被占用")
+        check_server(o)
+        require(read("systemctl", "is-enabled", "nfs-server") == "enabled", "已有 NFS 服务未启用开机自启")
+    elif uuid and not EXPORT.exists():
+        require(not any(o.path.iterdir()), "拒绝导出已有数据的目录")
+    return active
+
+
+def check_server(o):
+    sockets = read("ss", "-Hlnut", "( sport = :2049 )").splitlines()
+    require(len(sockets) == 1 and len(sockets[0].split()) >= 5 and sockets[0].split()[0] == "tcp"
+            and sockets[0].split()[4] == o.server + ":2049", "NFS 未仅监听指定 IPv4 地址")
+    exports = read("exportfs", "-v").split()
+    require(len(exports) == 2 and exports[0] == str(o.path) and exports[1].startswith(client_ip(o) + "(")
+            and {"rw", "sync", "secure", "mountpoint", "root_squash", "no_subtree_check"} <=
+            set(exports[1].split("(", 1)[1].rstrip(")").split(",")), "实际导出、访问来源或权限不匹配")
+    require("+4.1" in Path("/proc/fs/nfsd/versions").read_text().split(), "未启用 NFSv4.1")
+
+
+def preflight(o, *, preview, fresh=False):
+    if not o.device:
+        with socket.create_connection((o.server, 2049), timeout=5):
+            print("外部 NFS TCP 2049 可达，未挂载或修改远端共享", flush=True)
+        return None
+    require(read("sh", "-ec", '. /etc/os-release; printf "%s %s" "$ID" "$VERSION_ID"') == "rocky 9.0",
+            "本地自动部署 NFS Server 需要 Rocky Linux 9.0，已有共享可用 --external-nfs")
+    addresses = read("ip", "-4", "-o", "addr", "show", "scope", "global")
+    require(re.search(r"\binet " + re.escape(o.server) + "/", addresses),
+            "NFS 服务地址不在本机网卡，远端现有共享请用 --external-nfs")
+    tools = "systemd-escape lsblk blkid wipefs findmnt mount udevadm modprobe systemctl ss"
+    if not fresh:
+        tools += " rpc.nfsd rpc.mountd exportfs nfsconf"
+    for cmd in tools.split():
+        require(shutil.which(cmd), f"缺少 {cmd}，请核对系统工具、nfs-utils、xfsprogs")
+    run("modprobe", "-n", "nfsd")
+    run("findmnt", "--verify")
+    device, _ = disk.inspect(o, preview=preview)
+    check_config(o, device.uuid)
+    return device
+
+
+def configure_server(o, device):
+    if check_config(o, device.uuid):
+        print("复用已有 NFS 服务，未改动磁盘、配置或服务", flush=True)
+        return device.uuid
+    uuid = disk.mount(o, device)
+    if device.uuid:
+        require(not any(o.path.iterdir()) or EXPORT.exists(), "目录在检查后新增数据，停止导出")
+        if not EXPORT.exists():
+            os.chown(o.path, 65534, 65534)
+            o.path.chmod(0o711)
+    # Rocky 9.0's nfs-utils also parses rdma=n as a port name. Disable only
+    # the shipped setting in [nfsd], keeping all other sections and a backup.
+    before = disk.contents(CONF)
+    if before:
+        updated = re.sub(r"(?m)^(\[nfsd\]\n(?:[^\[\n][^\n]*\n|\n)*?)rdma=y$", r"\1#rdma=y", before)
+        disk.write_config(CONF, before, updated)
+    for path, expected in config(o, uuid).items():
+        current = disk.contents(path)
+        require(current in (None, expected), f"配置发生变化 {path}")
+        disk.write_config(path, current, expected)
+    require(read("nfsconf", "--get", "nfsd", "host") == o.server and
+            read("nfsconf", "--get", "nfsd", "vers3") == "n", "NFS 配置未生效")
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", "nfs-server")
+    run("systemctl", "is-active", "nfs-server")
+    run("systemctl", "is-enabled", "nfs-server")
+    check_server(o)
+    return uuid
+
+
+def setup(o, *, preview=False, verify_rw=False, expected=None, cluster_uid=None, base=None):
+    """Serialize standalone and post-install setup against cluster mutations."""
+    import cluster as c
+    with (nullcontext() if preview else open("/run/sealos-k8s-addon.lock", "a")) as lock:
+        if not preview:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        uid, nodes = c.guard(o.master, base)
+        require(not cluster_uid or uid == cluster_uid, "安装后集群 UID 已变化")
+        require(not list(host.STATE.glob("*.pending.json")) and not c.reset.JOURNAL.exists(),
+                "有未完成的集群操作，先恢复原任务")
+        require(not o.device or set(nodes) == {o.master}, "本地 NFS 仅用于单机集群，不会自动放行其他节点")
+        require(all(n["ready"] for n in nodes.values()) and c.components(nodes),
+                "请先检查节点、NFS CSI 驱动与各组件状态")
+        existing = class_exists(o)
+        device = preflight(o, preview=preview)
+        require(expected is None or device == expected, "数据盘与安装前检查不一致")
+        details = {"NFS 共享": f"{o.server}:{o.path}", "默认存储类": o.name}
+        if device:
+            details["NFS 数据盘"] = f"{device.path}，{device.size} 字节"
+        print(json.dumps(storage_class(o), ensure_ascii=False, indent=2), flush=True)
+        if preview:
+            print("仅预检，未格式化、挂载、启用服务或创建存储类", flush=True)
+            return details
+        if device:
+            details["NFS 磁盘 UUID"] = configure_server(o, device)
+        require(c.guard(o.master, base)[0] == uid, "创建存储类前集群 UID 变化")
+        if not existing and not class_exists(o):
+            c.kube("create", "-f", "-", input=json.dumps(storage_class(o)))
+        require(class_exists(o), "未找到目标默认存储类")
+        details["存储"] = "NFS CSI 默认存储类配置已核对"
+        if o.device and (not existing or not device.uuid or verify_rw):
+            storage_check.test(o.master, nodes, o.server, str(o.path), c.CONTROLLER, c.CONFIG,
+                               permanent=o.name)
+            details["存储"] += "，默认 PVC 动态创建、写入、重挂读取、归档及测试清理通过"
+        print(details["存储"], flush=True)
+        return details
 ''',
     'cluster.py': r'''#!/usr/bin/env python3
 """在第一台控制面上离线安装、验收、增加 Master 或 Worker。"""
@@ -2800,6 +3367,7 @@ import host_probe
 import rejoin
 import profiles
 import k9s_tool
+import nfs_server
 import reset
 import offline as host
 import official
@@ -3271,7 +3839,20 @@ def install(ip, resume=False, check=False):
     host.files_to_send()
     k9s_tool.preflight()
     if not resume:
-        host.preflight(ip)
+        try:
+            host.preflight(ip)
+        except host.MissingRockyKey:
+            # Only the signed, pinned Rocky profile in a staged split kit is
+            # eligible. Never promote a key for an arbitrary legacy directory.
+            import linux_packages
+            import rocky
+            rpm, _ = linux_packages.PROFILES["rpm"]
+            if not (host.ENTRY and official.selected(BASE) and
+                    host.digest(host.DEPS / "SHA256SUMS") == official.addons()[rpm + "/SHA256SUMS"]):
+                raise
+            rocky.repair_key(check_only=check)
+            if not check:
+                host.rpm_packages(test=True)
         if check:
             print("预检完成，未安装或修改主机")
             return
@@ -3545,10 +4126,16 @@ def reset_or_reinstall(args):
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("check", "install", "resume", "verify", "install-k9s",
+    for name in ("check", "install", "setup-nfs", "resume", "verify", "install-k9s",
                  "add-master", "add-worker", "finish-add", "remove-worker", "reset", "reinstall"):
         sub = actions.add_parser(name, allow_abbrev=False)
         sub.add_argument("--master-ip", type=ipv4, required=True, help="首个 Master 的私网地址")
+        if name in ("check", "install", "setup-nfs"):
+            nfs_server.arguments(sub)
+        if name == "setup-nfs":
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("--check-only", "--plan", action="store_true", help="只读核对当前单机和存储计划")
+            mode.add_argument("--verify-rw", action="store_true", help="对现有本机默认存储类复验动态 PVC 和归档")
         if name in ("check", "install"):
             sub.add_argument("--offline-dir", type=Path,
                              help="单机首装或预检，扫描四个本地分包和同名 .sha256。安装后保留任务目录中的 sealos-kit/")
@@ -3597,6 +4184,12 @@ def cli():
             sub.add_argument("--k9s-ui", action="store_true", help="核对只读 K9s 节点和系统 Pod 界面")
             sub.add_argument("--smoke", action="store_true", help="创建临时资源逐节点验证数据路径")
     args = parser.parse_args()
+    if args.action == "setup-nfs":
+        options = nfs_server.options(args, parser)
+        if args.external_nfs and args.verify_rw:
+            parser.error("外部共享请用 verify --nfs-server 和 --nfs-share 另行验收")
+        host.linux()
+        return nfs_server.setup(options, preview=args.check_only, verify_rw=args.verify_rw)
     if args.action == "verify":
         if args.test_nfs:
             if not args.worker_ip or args.nfs_server or args.nfs_share or args.smoke or args.k9s_ui:
@@ -3616,6 +4209,7 @@ def cli():
         if lifecycle.managed(args):
             return lifecycle.expand(args)
     if args.action in ("check", "install"):
+        storage = nfs_server.options(args, parser)
         if args.offline_dir is not None:
             if args.action == "check" and (args.worker_ip or args.before_reset):
                 parser.error("--offline-dir 仅用于首台空机，不能与 --worker-ip 或 --before-reset 同用")
@@ -3623,7 +4217,7 @@ def cli():
             # while launching the separate media workflow or its child commands.
             import fresh
             return fresh.single_master(args.master_ip, args.offline_dir, args.run_dir,
-                                       check_only=args.action == "check" or args.check_only)
+                                       check_only=args.action == "check" or args.check_only, storage=storage)
         if args.run_dir or (args.action == "install" and (args.check_only or args.isolate)):
             parser.error("单机 --run-dir、--check-only 和 --isolate 需要 --offline-dir。旧完整包预检请使用 check")
     host.linux()
@@ -5064,8 +5658,9 @@ def cli_main():
 if __name__ == "__main__":
     cli_main()
 ''',
-    'fresh.py': r'''"""双节点新机预检、离线首装与验收。在 Ubuntu Master 上运行，已有集群将被拒绝。"""
+    'fresh.py': r'''"""离线首装与验收。单机支持 Ubuntu 22.04、Rocky 9.0，双机首装仍使用 Ubuntu Master。"""
 import argparse
+from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -5080,6 +5675,7 @@ import acceptance as checks
 import access
 import cluster as c
 import linux_packages
+import nfs_server
 import offline as host
 import official
 import profiles
@@ -5207,7 +5803,8 @@ class Installer(rt.Workflow):
                 packages = official.package_source(self.a, self.companion)
                 self.files = official.stage_kit(self.kit, self.selection, self.companion,
                                                 explicit=self.a.addons_sha256, packages_dir=packages,
-                                                packages_sha256=self.a.packages_sha256)
+                                                packages_sha256=self.a.packages_sha256,
+                                                primary=self.primary if not self.worker else None)
             except (OSError, ValueError, EOFError, tarfile.TarError) as exc:
                 raise RuntimeError("配套组件读取失败，请检查磁盘及组件来源。" + official.MEDIA_HELP) from exc
             require(self.files["k8s.py"] == digest(host.ENTRY), "入口变化，请核对 k8s.py 校验文件")
@@ -5226,7 +5823,7 @@ class Installer(rt.Workflow):
         require(self.files.get("tools/" + host.NFS_DEB) == host.NFS_SHA, "请重新构建含 NFS 验收工具的完整包")
         base = self.kit / "sealos-k8s-offline"
         result["Sealos CLI 目标版本"] = host.sealos_version(base)
-        require(profiles.select(self.kit, self.primary)[0] == self.kit, "请以 Ubuntu 22.04 依赖为基础包")
+        require(profiles.select(self.kit, self.primary)[0] == self.kit, "工作目录中的系统依赖与 Master 不匹配")
         return result
 
     def command(self, name, argv, cwd=None):
@@ -5306,8 +5903,11 @@ class Installer(rt.Workflow):
         self.uid, nodes = c.guard(self.master, self.kit / official.BASE)
         self.master_uid = nodes[self.master]["uid"]
         self.check_cluster(False)
-        return {"新集群 UID": self.uid, "Master UID": self.master_uid,
-                "首装网络请求": rt.network_result(output, 6)}
+        result = {"新集群 UID": self.uid, "Master UID": self.master_uid,
+                  "首装网络请求": rt.network_result(output, 6)}
+        if "已导入 Rocky 9 正式公钥" in output:
+            result["Rocky 公钥"] = "复核后已导入系统自带发行公钥，系统验签和离线 DNF 测试事务通过"
+        return result
 
 
 class Fresh(Installer):
@@ -5635,8 +6235,11 @@ class SingleMaster(Installer):
         if hasattr(self, "first"):
             require(current == self.first, "首台 Master 身份已变化，停止安装")
         self.first = current
-        self.primary = read(*OS)
-        require(self.primary == "ubuntu\n22.04\nx86_64", "单机首装需要 Ubuntu 22.04 x86_64 空机")
+        primary = read(*OS)
+        require(primary in {identity.strip() for _, identity in linux_packages.PROFILES.values()},
+                "单机首装需要 Ubuntu 22.04 或 Rocky Linux 9.0 x86_64 空机")
+        require(primary == getattr(self, "primary", primary), "首台 Master 系统指纹变化")
+        self.primary = primary
         return {"空机核验": "首台 Master，无需 Worker", "系统": profiles.profile(self.primary)}
 
     def hosts(self):
@@ -5646,7 +6249,16 @@ class SingleMaster(Installer):
             self.guard(self.master, "check")
         except (OSError, sp.SubprocessError) as exc:
             raise RuntimeError("检查 egress.log、nft、systemd-run 和默认路由。预检未启用隔离") from exc
-        return {"Master 部署条件": summary}
+        details = {"Master 部署条件": summary}
+        if self.a.storage:
+            o = self.a.storage
+            self.disk = nfs_server.preflight(o, preview=self.a.check_only, fresh=True)
+            details["NFS 预检"] = f"{o.server}:{o.path}，默认存储类 {o.name}"
+            if self.disk:
+                details["数据盘预检"] = f"{self.disk.path}，{self.disk.size} 字节，序列号 {self.disk.serial}"
+            rt.atomic(self.root / "storageclass.json",
+                      json.dumps(nfs_server.storage_class(o), indent=2, ensure_ascii=False) + "\n")
+        return details
 
     def archive(self):
         # Select the four files once. Do not fall back to a legacy kit or downloads.
@@ -5666,9 +6278,10 @@ class SingleMaster(Installer):
 
     def integrity(self):
         result = super().integrity()
-        # The Ubuntu profile was verified above. Keep Rocky too, even though
-        # no Worker is present yet. Both will be selected by cluster.stage().
-        profiles.select(self.kit, linux_packages.PROFILES["rpm"][1])
+        for _, identity in linux_packages.PROFILES.values():
+            if identity.strip() != self.primary:
+                profiles.select(self.kit, identity)
+        result["主依赖"] = profiles.profile(self.primary)
         return result
 
     def cli(self, action, *args):
@@ -5680,9 +6293,20 @@ class SingleMaster(Installer):
     def dependencies(self):
         output = self.master_dependencies()
         require("预检完成，未安装或修改主机" in output, "首台主机预检未完成，请查看 master-check.log")
-        result = {"系统依赖": "Ubuntu 离线安装模拟通过，已核对 K9s 及 Sealos CLI"}
+        rocky = self.primary.startswith("rocky\n")
+        preview = "NOKEY 350d275d，预检只使用临时 RPM 库" in output
+        if rocky:
+            require("RPM 签名已核对" in output or (preview and "独立验签通过" in output),
+                    "缺少 Rocky 9 RPM 签名核验记录")
+        method = "Rocky 9 DNF" if rocky else "Ubuntu APT"
+        if preview:
+            method = "Rocky 9 临时 RPM 库"
+        result = {"系统依赖": method + " 离线事务模拟通过，已核对 K9s 及 Sealos CLI"}
+        if preview:
+            result["Rocky 公钥"] = "系统缺少 350d275d。仅临时验签，正式安装时复核后再导入"
+            print(result["Rocky 公钥"], flush=True)
         for line in output.splitlines():
-            if re.fullmatch(r"离线依赖待处理 DEB (无|[a-zA-Z0-9.,:_%+~ -]+)", line):
+            if re.fullmatch(r"离线依赖待处理 (DEB|RPM) (无|[a-zA-Z0-9.,:_%+~ -]+)", line):
                 result["Master 待处理依赖"] = line.split(" ", 1)[1]
         return result
 
@@ -5693,11 +6317,29 @@ class SingleMaster(Installer):
     def install(self):
         require(not self.a.check_only, "预检任务不得安装")
         self.preflight()
+        if self.a.storage:
+            require(self.disk == nfs_server.preflight(self.a.storage, preview=False, fresh=True),
+                    "NFS 数据盘与主机预检不一致")
         self.guards.append(self.master)
         self.guard(self.master, "on")
         self.report.data["details"]["隔离开始"] = rt.now() + " 首台 Master"
         self.probe()
         return self.install_master()
+
+    def permanent_storage(self):
+        self.check_cluster(False)
+        self.probe()
+        log = self.root / "nfs.log"
+        print("常驻存储日志", log, flush=True)
+        try:
+            with log.open("x") as output, redirect_stdout(output):
+                result = nfs_server.setup(self.a.storage, expected=self.disk, cluster_uid=self.uid,
+                                          base=self.kit / official.BASE)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+            raise RuntimeError(f"集群已创建，请检查 nfs.log 并使用 setup-nfs 单独重试，勿重装。{exc}") from exc
+        self.check_cluster(False)
+        self.probe()
+        return result
 
     def verify(self):
         self.check_cluster(False)
@@ -5730,6 +6372,8 @@ class SingleMaster(Installer):
         actions = [self.preflight, self.hosts, self.archive, self.integrity, self.dependencies]
         if not self.a.check_only:
             actions += [self.install, self.verify]
+            if self.a.storage:
+                actions.append(self.permanent_storage)
         self.execute(actions)
         if not self.a.check_only:
             print("请保留整个工作目录。验收和扩容使用", self.kit / "k8s.py", flush=True)
@@ -5745,10 +6389,13 @@ def local_args(master, directory, run_dir, check_only):
                            sealos_sha256=None, k8s_sha256=None, addons_sha256=None)
 
 
-def single_master(master, directory, run_dir=None, *, check_only=False, parent=None):
+def single_master(master, directory, run_dir=None, *, check_only=False, parent=None, storage=None):
     """Use the same code for standalone and nested single-Master installation."""
     a = local_args(master, directory, run_dir, check_only)
+    a.storage = storage
     stages = MASTER_STAGES[:5] + ["cleanup"] if check_only else MASTER_STAGES
+    if storage and not check_only:
+        stages = MASTER_STAGES[:-1] + ["nfs", "cleanup"]
     job = (a, SingleMaster, stages, "空机预检" if check_only else "首次离线安装验收")
     return rt.subjob(parent, *job) if parent else rt.launch(*job)
 

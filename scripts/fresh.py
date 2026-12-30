@@ -1,5 +1,6 @@
-"""双节点新机预检、离线首装与验收。在 Ubuntu Master 上运行，已有集群将被拒绝。"""
+"""离线首装与验收。单机支持 Ubuntu 22.04、Rocky 9.0，双机首装仍使用 Ubuntu Master。"""
 import argparse
+from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import acceptance as checks
 import access
 import cluster as c
 import linux_packages
+import nfs_server
 import offline as host
 import official
 import profiles
@@ -141,7 +143,8 @@ class Installer(rt.Workflow):
                 packages = official.package_source(self.a, self.companion)
                 self.files = official.stage_kit(self.kit, self.selection, self.companion,
                                                 explicit=self.a.addons_sha256, packages_dir=packages,
-                                                packages_sha256=self.a.packages_sha256)
+                                                packages_sha256=self.a.packages_sha256,
+                                                primary=self.primary if not self.worker else None)
             except (OSError, ValueError, EOFError, tarfile.TarError) as exc:
                 raise RuntimeError("配套组件读取失败，请检查磁盘及组件来源。" + official.MEDIA_HELP) from exc
             require(self.files["k8s.py"] == digest(host.ENTRY), "入口变化，请核对 k8s.py 校验文件")
@@ -160,7 +163,7 @@ class Installer(rt.Workflow):
         require(self.files.get("tools/" + host.NFS_DEB) == host.NFS_SHA, "请重新构建含 NFS 验收工具的完整包")
         base = self.kit / "sealos-k8s-offline"
         result["Sealos CLI 目标版本"] = host.sealos_version(base)
-        require(profiles.select(self.kit, self.primary)[0] == self.kit, "请以 Ubuntu 22.04 依赖为基础包")
+        require(profiles.select(self.kit, self.primary)[0] == self.kit, "工作目录中的系统依赖与 Master 不匹配")
         return result
 
     def command(self, name, argv, cwd=None):
@@ -240,8 +243,11 @@ class Installer(rt.Workflow):
         self.uid, nodes = c.guard(self.master, self.kit / official.BASE)
         self.master_uid = nodes[self.master]["uid"]
         self.check_cluster(False)
-        return {"新集群 UID": self.uid, "Master UID": self.master_uid,
-                "首装网络请求": rt.network_result(output, 6)}
+        result = {"新集群 UID": self.uid, "Master UID": self.master_uid,
+                  "首装网络请求": rt.network_result(output, 6)}
+        if "已导入 Rocky 9 正式公钥" in output:
+            result["Rocky 公钥"] = "复核后已导入系统自带发行公钥，系统验签和离线 DNF 测试事务通过"
+        return result
 
 
 class Fresh(Installer):
@@ -569,8 +575,11 @@ class SingleMaster(Installer):
         if hasattr(self, "first"):
             require(current == self.first, "首台 Master 身份已变化，停止安装")
         self.first = current
-        self.primary = read(*OS)
-        require(self.primary == "ubuntu\n22.04\nx86_64", "单机首装需要 Ubuntu 22.04 x86_64 空机")
+        primary = read(*OS)
+        require(primary in {identity.strip() for _, identity in linux_packages.PROFILES.values()},
+                "单机首装需要 Ubuntu 22.04 或 Rocky Linux 9.0 x86_64 空机")
+        require(primary == getattr(self, "primary", primary), "首台 Master 系统指纹变化")
+        self.primary = primary
         return {"空机核验": "首台 Master，无需 Worker", "系统": profiles.profile(self.primary)}
 
     def hosts(self):
@@ -580,7 +589,16 @@ class SingleMaster(Installer):
             self.guard(self.master, "check")
         except (OSError, sp.SubprocessError) as exc:
             raise RuntimeError("检查 egress.log、nft、systemd-run 和默认路由。预检未启用隔离") from exc
-        return {"Master 部署条件": summary}
+        details = {"Master 部署条件": summary}
+        if self.a.storage:
+            o = self.a.storage
+            self.disk = nfs_server.preflight(o, preview=self.a.check_only, fresh=True)
+            details["NFS 预检"] = f"{o.server}:{o.path}，默认存储类 {o.name}"
+            if self.disk:
+                details["数据盘预检"] = f"{self.disk.path}，{self.disk.size} 字节，序列号 {self.disk.serial}"
+            rt.atomic(self.root / "storageclass.json",
+                      json.dumps(nfs_server.storage_class(o), indent=2, ensure_ascii=False) + "\n")
+        return details
 
     def archive(self):
         # Select the four files once. Do not fall back to a legacy kit or downloads.
@@ -600,9 +618,10 @@ class SingleMaster(Installer):
 
     def integrity(self):
         result = super().integrity()
-        # The Ubuntu profile was verified above. Keep Rocky too, even though
-        # no Worker is present yet. Both will be selected by cluster.stage().
-        profiles.select(self.kit, linux_packages.PROFILES["rpm"][1])
+        for _, identity in linux_packages.PROFILES.values():
+            if identity.strip() != self.primary:
+                profiles.select(self.kit, identity)
+        result["主依赖"] = profiles.profile(self.primary)
         return result
 
     def cli(self, action, *args):
@@ -614,9 +633,20 @@ class SingleMaster(Installer):
     def dependencies(self):
         output = self.master_dependencies()
         require("预检完成，未安装或修改主机" in output, "首台主机预检未完成，请查看 master-check.log")
-        result = {"系统依赖": "Ubuntu 离线安装模拟通过，已核对 K9s 及 Sealos CLI"}
+        rocky = self.primary.startswith("rocky\n")
+        preview = "NOKEY 350d275d，预检只使用临时 RPM 库" in output
+        if rocky:
+            require("RPM 签名已核对" in output or (preview and "独立验签通过" in output),
+                    "缺少 Rocky 9 RPM 签名核验记录")
+        method = "Rocky 9 DNF" if rocky else "Ubuntu APT"
+        if preview:
+            method = "Rocky 9 临时 RPM 库"
+        result = {"系统依赖": method + " 离线事务模拟通过，已核对 K9s 及 Sealos CLI"}
+        if preview:
+            result["Rocky 公钥"] = "系统缺少 350d275d。仅临时验签，正式安装时复核后再导入"
+            print(result["Rocky 公钥"], flush=True)
         for line in output.splitlines():
-            if re.fullmatch(r"离线依赖待处理 DEB (无|[a-zA-Z0-9.,:_%+~ -]+)", line):
+            if re.fullmatch(r"离线依赖待处理 (DEB|RPM) (无|[a-zA-Z0-9.,:_%+~ -]+)", line):
                 result["Master 待处理依赖"] = line.split(" ", 1)[1]
         return result
 
@@ -627,11 +657,29 @@ class SingleMaster(Installer):
     def install(self):
         require(not self.a.check_only, "预检任务不得安装")
         self.preflight()
+        if self.a.storage:
+            require(self.disk == nfs_server.preflight(self.a.storage, preview=False, fresh=True),
+                    "NFS 数据盘与主机预检不一致")
         self.guards.append(self.master)
         self.guard(self.master, "on")
         self.report.data["details"]["隔离开始"] = rt.now() + " 首台 Master"
         self.probe()
         return self.install_master()
+
+    def permanent_storage(self):
+        self.check_cluster(False)
+        self.probe()
+        log = self.root / "nfs.log"
+        print("常驻存储日志", log, flush=True)
+        try:
+            with log.open("x") as output, redirect_stdout(output):
+                result = nfs_server.setup(self.a.storage, expected=self.disk, cluster_uid=self.uid,
+                                          base=self.kit / official.BASE)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+            raise RuntimeError(f"集群已创建，请检查 nfs.log 并使用 setup-nfs 单独重试，勿重装。{exc}") from exc
+        self.check_cluster(False)
+        self.probe()
+        return result
 
     def verify(self):
         self.check_cluster(False)
@@ -664,6 +712,8 @@ class SingleMaster(Installer):
         actions = [self.preflight, self.hosts, self.archive, self.integrity, self.dependencies]
         if not self.a.check_only:
             actions += [self.install, self.verify]
+            if self.a.storage:
+                actions.append(self.permanent_storage)
         self.execute(actions)
         if not self.a.check_only:
             print("请保留整个工作目录。验收和扩容使用", self.kit / "k8s.py", flush=True)
@@ -679,10 +729,13 @@ def local_args(master, directory, run_dir, check_only):
                            sealos_sha256=None, k8s_sha256=None, addons_sha256=None)
 
 
-def single_master(master, directory, run_dir=None, *, check_only=False, parent=None):
+def single_master(master, directory, run_dir=None, *, check_only=False, parent=None, storage=None):
     """Use the same code for standalone and nested single-Master installation."""
     a = local_args(master, directory, run_dir, check_only)
+    a.storage = storage
     stages = MASTER_STAGES[:5] + ["cleanup"] if check_only else MASTER_STAGES
+    if storage and not check_only:
+        stages = MASTER_STAGES[:-1] + ["nfs", "cleanup"]
     job = (a, SingleMaster, stages, "空机预检" if check_only else "首次离线安装验收")
     return rt.subjob(parent, *job) if parent else rt.launch(*job)
 

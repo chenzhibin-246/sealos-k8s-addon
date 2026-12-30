@@ -1,4 +1,4 @@
-"""Offline repair for a missing Rocky 9 release key, only during fresh provisioning."""
+"""Offline verification and optional repair of the Rocky 9 release key on fresh hosts."""
 from contextlib import closing
 from pathlib import Path
 import shutil
@@ -50,7 +50,7 @@ def test_inventory(folder, candidate, pending, snapshot):
         run("rpm", "--dbpath", mirror, "--test", "-i", *pending)
 
 
-def repair_key():
+def repair_key(*, check_only=False):
     require(read("sh", "-ec", '. /etc/os-release; printf "%s %s" "$ID" "$VERSION_ID"') == "rocky 9.0"
             and (host.DEPS / "HOST-OS.txt").read_text().splitlines() == ["rocky", "9.0", "x86_64"],
             "仅允许修复匹配的 Rocky 9.0 x86_64 新机")
@@ -76,5 +76,9 @@ def repair_key():
         test_inventory(root, candidate, pending, installed)
         require(installed == host.rpm_inventory(), "系统软件包清单变化，请停止其他事务后重试")
         print("Rocky 9 正式公钥", FINGERPRINT, "独立验签通过", len(packages), "个 RPM，事务预演成功", flush=True)
+        if check_only:
+            print("离线依赖待处理 RPM", ", ".join(p.name for p in pending) or "无", flush=True)
+            print("NOKEY 350d275d，预检只使用临时 RPM 库，正式安装复验后才导入系统自带公钥", flush=True)
+            return
         run("rpmkeys", "--import", candidate)
         print("已导入 Rocky 9 正式公钥，重新核验系统信任和依赖", flush=True)

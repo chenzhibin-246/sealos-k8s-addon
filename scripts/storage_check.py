@@ -1,15 +1,38 @@
 """Opt-in NFS CSI dynamic provisioning and remount check."""
 from contextlib import ExitStack
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import hashlib
 import json
+import os
 import re
 import secrets
+import stat
 
 from offline import ipv4, read, require
 
 
-def test(master, nodes, server, share, image, config):
+def check_marker(share, directory, marker, *, cleanup=False):
+    """Only touch the single file created by this proof on the mounted disk."""
+    root = Path(share)
+    require(root.is_mount() and root.resolve() == root and
+            re.fullmatch(r"(?:archived-)?pvc-[0-9a-f-]{36}", directory), "测试目录或挂载点异常")
+    folder = os.open(root / directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require(os.fstat(folder).st_dev == root.stat().st_dev and os.listdir(folder) == ["test"],
+                "测试卷目录包含意外内容，拒绝清理")
+        fd = os.open("test", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                    f.read(128) == (marker + "\n").encode(), "数据盘上的测试标记不匹配")
+        if cleanup:
+            os.unlink("test", dir_fd=folder)
+            os.rmdir(root / directory)
+    finally:
+        os.close(folder)
+
+
+def test(master, nodes, server, share, image, config, *, permanent=None):
     if server != "127.0.0.1":
         ipv4(server)
     require(re.fullmatch(r"/[A-Za-z0-9._/-]*", share) and ".." not in PurePosixPath(share).parts,
@@ -31,13 +54,14 @@ def test(master, nodes, server, share, image, config):
         return k("-n", ns, *args)
 
     def use(name, node, cmd):
+        user = (10001 if name == "writer" else 10002) if permanent else 65534
         create({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": ns},
                 "spec": {"nodeSelector": {"kubernetes.io/hostname": node},
                          "tolerations": [{"key": "node-role.kubernetes.io/control-plane",
                                           "operator": "Exists", "effect": "NoSchedule"}],
                          "automountServiceAccountToken": False, "restartPolicy": "Never",
                          "terminationGracePeriodSeconds": 10,
-                         "securityContext": {"runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534},
+                         "securityContext": {"runAsNonRoot": True, "runAsUser": user, "runAsGroup": user},
                          "containers": [{"name": "check", "image": image, "imagePullPolicy": "Never",
                                          "command": ["sh", "-ec", cmd],
                                          "volumeMounts": [{"name": "storage", "mountPath": "/proof"}]}],
@@ -65,26 +89,42 @@ def test(master, nodes, server, share, image, config):
     with ExitStack() as cleanup:
         k("create", "namespace", ns)
         cleanup.callback(delete, "namespace", ns)
-        create({"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": ns},
-                "provisioner": "nfs.csi.k8s.io", "parameters": {"server": server, "share": share},
-                "mountOptions": ["nfsvers=4.1", "proto=tcp"], "reclaimPolicy": "Delete",
-                "volumeBindingMode": "Immediate"})
-        cleanup.callback(delete, "storageclass", ns)
+        if not permanent:
+            create({"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": ns},
+                    "provisioner": "nfs.csi.k8s.io", "parameters": {"server": server, "share": share},
+                    "mountOptions": ["nfsvers=4.1", "proto=tcp"], "reclaimPolicy": "Delete",
+                    "volumeBindingMode": "Immediate"})
+            cleanup.callback(delete, "storageclass", ns)
+        # Deliberately omit storageClassName to exercise admission defaulting.
+        choose = {} if permanent else {"storageClassName": ns}
         create({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
                 "metadata": {"namespace": ns, "name": "proof"},
-                "spec": {"storageClassName": ns, "accessModes": ["ReadWriteMany"],
+                "spec": {**choose, "accessModes": ["ReadWriteMany"],
                          "resources": {"requests": {"storage": "32Mi"}}}})
         try:
             local("wait", "--for=jsonpath={.status.phase}=Bound", "pvc/proof", "--timeout=150s")
             volume = local("get", "pvc", "proof", "-o", "jsonpath={.spec.volumeName}")
-            require(volume and k("get", "pv", volume, "-o", "jsonpath={.spec.storageClassName}") == ns,
+            require(volume and k("get", "pv", volume, "-o", "jsonpath={.spec.storageClassName}") == (permanent or ns),
                     "PV 不属于本次测试")
+            if permanent:
+                uid = local("get", "pvc", "proof", "-o", "jsonpath={.metadata.uid}")
+                pv = json.loads(k("get", "pv", volume, "-o", "json"))["spec"]
+                attrs = pv["csi"]["volumeAttributes"]
+                require(volume == "pvc-" + uid and pv["claimRef"]["uid"] == uid
+                        and pv["csi"]["driver"] == "nfs.csi.k8s.io" and attrs["server"] == server
+                        and attrs["share"] == share and attrs["onDelete"] == "archive",
+                        "默认测试卷身份、共享或归档策略异常")
             print("NFS CSI Bound", volume)
-            use("writer", nodes[master]["name"], f"echo {marker} >/proof/test; sync; cat /proof/test")
+            use("writer", nodes[master]["name"], f"umask 022; echo {marker} >/proof/test; sync; cat /proof/test")
             for index, node in enumerate(readers):
                 use(f"reader-{index}", node, "cat /proof/test")
+            if permanent:
+                check_marker(share, volume, marker)
         finally:
             local("delete", "pvc", "proof", "--ignore-not-found", "--timeout=120s")
         if k("get", "pv", volume, "--ignore-not-found", "-o", "name"):
             k("wait", "--for=delete", "pv/" + volume, "--timeout=120s")
+        if permanent:
+            check_marker(share, "archived-" + volume, marker, cleanup=True)
+            print("NFS CSI 默认存储类、数据盘落点和归档已核对，已回收本次测试目录", permanent)
     print("NFS CSI 动态供给、重新挂载和回收通过", ns)

@@ -1,10 +1,10 @@
 # sealos-k8s-addon
 
-[从零部署手册](docs/DEPLOYMENT.md) · [单机首装](#单台新主机安装) · [双机首装](#使用官方包自选版本) · [增加 Master 或 Worker](#扩容现有集群)
+[从零部署手册](docs/DEPLOYMENT.md) · [单机首装](#单台新主机安装) · [Rocky 单机与常驻 NFS](docs/DEPLOYMENT.md#rocky-nfs) · [双机首装](#使用官方包自选版本) · [增加 Master 或 Worker](#扩容现有集群)
 
-**单机首装和双机首装共用一套文件。** 从 [v1.9.0 Release](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) 下载 `k8s.py`、Sealos、Kubernetes 镜像、配套组件和 Linux 依赖，以及这五个文件各自的 `.sha256`，共 10 个安装文件。先在 Master [校验并预检](docs/DEPLOYMENT.md#p04)，单机用 `install --offline-dir`，双机用 `fresh --offline-dir`。已有本版单机集群可直接[原地加节点](docs/DEPLOYMENT.md#p14)。
+**本分支支持 Ubuntu 22.04 和 Rocky Linux 9.0 x86_64 单机首装。** 使用同一提交的 [k8s.py](k8s.py) 和 [k8s.py.sha256](k8s.py.sha256)，配合 [v1.9.0 Release](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.9.0) 的 Sealos、Kubernetes、配套组件、Linux 依赖四个分包及其 `.sha256`，共 10 个文件。原 v1.9.0 入口没有 Rocky 单机和常驻 NFS 功能。先在 Master [校验并预检](docs/DEPLOYMENT.md#p04)，单机用 `install --offline-dir`，双机用 `fresh --offline-dir`。
 
-[PDF 部署手册](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos-k8s-addon-v1.9.0-deployment.pdf) · [手册 SHA256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos-k8s-addon-v1.9.0-deployment.pdf.sha256) · [安装文件及校验清单](releases/v1.9.0/README.md)
+[历史 v1.9.0 PDF](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos-k8s-addon-v1.9.0-deployment.pdf) · [手册 SHA256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.9.0/sealos-k8s-addon-v1.9.0-deployment.pdf.sha256) · [v1.9.0 安装文件及校验清单](releases/v1.9.0/README.md)
 
 **客户只需操作一个文件 `k8s.py`，在首台 Master 上运行。** 不用登录 Worker 执行脚本。运行 `python3 k8s.py` 只会显示用法。按场景选一行即可，无需按表中顺序操作。
 
@@ -12,6 +12,8 @@
 | --- | --- | --- |
 | 先判断一台新主机能否安装 | `check` | 裸脚本只查主机。带 `--offline-dir` 可连同四个分包预检 |
 | 先安装一台可扩容的 Master | [`install --offline-dir /opt/offline`](#单台新主机安装) | 使用四个分包。只预检加 `--check-only`。旧完整工作目录仍可直接 `install` |
+| Rocky 单机首装同时部署 NFS Server 和默认存储类 | [`install --offline-dir` 加 `--data-disk`](docs/DEPLOYMENT.md#rocky-nfs) | 数据盘、挂载路径、NFS 私网 IP 和存储类名称可配，格式化空盘需确认序列号 |
+| 已有集群补齐 NFS 或接入现有共享 | [`setup-nfs`](docs/DEPLOYMENT.md#rocky-nfs) | 在原 Master 上单独操作，支持 `--check-only` 和本机 `--verify-rw`，无需重装集群 |
 | 只检查两台新机 | `fresh --check-only` | 入口和 Worker 登录信息。带齐分包可检查制品和两端系统依赖 |
 | 两台新机离线首装 | [`fresh --offline-dir /opt/offline`](#使用官方包自选版本) | 同一套四包和新 Worker 登录信息。也可分别指定归档 |
 | 从 Release 取四个分包并首装 | [`fresh --split-release`](#从-github-获取四个分包) | v1.9.0 入口和新机登录信息。Master 访问不了 GitHub API 时自动改由 Worker 下载 |
@@ -53,7 +55,7 @@ python3 k8s.py check --master-ip 192.168.7.10 --worker-ip 192.168.7.20
 
 ## 单台新主机安装
 
-只有一台主机时选择这一节。使用 Ubuntu 22.04 x86_64 专用空机，先确认 root 可通过私网 IP 公钥 SSH 自连。无需 Worker 地址、密钥或指纹。准备[同一套分包](docs/DEPLOYMENT.md#p04)，全部放入 `/opt/offline`，不用解压。在首台 Master 上换好私网地址。
+使用 Ubuntu 22.04 或 Rocky Linux 9.0 x86_64 专用空机，先确认 root 可通过私网 IP 公钥 SSH 自连。无需 Worker 地址、密钥或指纹。准备[同一套分包](docs/DEPLOYMENT.md#p04)，全部放入 `/opt/offline`，不用解压。在首台 Master 上换好私网地址。
 
 ```bash
 MASTER=192.168.7.10
@@ -63,13 +65,13 @@ ENTRY="$D/k8s.py"
   python3 -I -B "$ENTRY" install --help
 ```
 
-可选的带包预检会执行 6 阶段，等价于 `check --master-ip "$MASTER" --offline-dir "$D"`。校验全部归档和两套依赖，实际模拟本机 APT 事务，渲染四个 Chart。它保留报告和日志，回收预检工作目录，不启用出口隔离、不安装。
+带包预检共 6 阶段，等价于 `check --master-ip "$MASTER" --offline-dir "$D"`。脚本校验归档和两套依赖，按主机选择 APT 或 RPM/DNF，渲染四个 Chart。Rocky 9.0 缺少发行公钥 `350d275d` 时在临时 RPM 库独立验签、模拟事务，正式安装复核通过后才导入系统自带公钥。预检只保留报告和日志。
 
 ```bash
 python3 -I -B -u "$ENTRY" install --master-ip "$MASTER" --offline-dir "$D" --check-only
 ```
 
-正式安装命令本身会先检查。保留输出中的任务路径。下面指定的 `--run-dir` 可以省略，默认在 `/opt/sealos-release` 下新建。指定路径必须是输入目录之外、父目录仅 root 可写、无软链接的全新绝对路径。不要复用预检目录。
+下面的命令只安装集群和插件。**需要同时安装本地 NFS 时，改用下方的[存储方案](#rocky-单机配置常驻-nfs)，两种首装命令只选一种。** `--run-dir` 可以省略，默认在 `/opt/sealos-release` 下新建。指定路径必须是输入目录之外、父目录仅 root 可写、无软链接的全新绝对路径。不要复用预检目录。
 
 ```bash
 RUN=/opt/sealos-release/master-$(date +%Y%m%d-%H%M%S)
@@ -88,6 +90,36 @@ kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide
 ```
 
 **单机到此完成。** 请保存整个正式任务目录，包括 `sealos-kit/official.lock`、`k8s.py`、镜像与 Ubuntu/Rocky 两套依赖。之后[增加 Master 或 Worker](#扩容现有集群)就使用这里的 `APP`，不重新安装。只保留下载目录里的脚本不足以扩容。
+
+## Rocky 单机配置常驻 NFS
+
+以下 Bash 示例将独立整盘挂到 `/data/nfs-data/k8s_data`，仅授权本机私网地址，并用已有的 CSI 驱动创建默认 `nfs-client`。将变量换成当前主机的值。先查看预检输出，再核对云盘身份。
+
+```bash
+MASTER=192.168.7.10
+D=/opt/offline
+NFS=(--data-disk /dev/vdb --nfs-mount-path /data/nfs-data/k8s_data
+     --nfs-server-ip "$MASTER" --storage-class nfs-client)
+python3 -I -B -u "$D/k8s.py" install --master-ip "$MASTER" --offline-dir "$D" "${NFS[@]}" --check-only
+```
+
+**仅确认可清空的无签名新盘**才执行下一步。人工填写预检显示的序列号或 WWN，程序会重新检查设备并创建 XFS。已有匹配的 UUID 持久挂载请省略格式化参数。启用存储后正式报告应为 9/9。
+
+```bash
+read -r -p '已核对的新盘序列号或 WWN ' SERIAL
+python3 -I -B -u "$D/k8s.py" install --master-ip "$MASTER" --offline-dir "$D" \
+  "${NFS[@]}" --format-empty-disk "$SERIAL"
+```
+
+**已有集群**请使用 `setup-nfs`，先加 `--check-only`。首次配置新盘时按同样规则确认序列号。已有匹配配置可以直接复验。
+
+```bash
+python3 -I -B -u "$D/k8s.py" setup-nfs --master-ip "$MASTER" "${NFS[@]}" --check-only
+python3 -I -B -u "$D/k8s.py" setup-nfs --master-ip "$MASTER" "${NFS[@]}" --verify-rw
+kubectl get sc
+```
+
+删除 PVC 时会把后端目录改名为 `archived-pvc-*`，仍占用同一块盘。已有外部 NFS 共享可使用 `--external-nfs`，只创建存储类。请查看[准备条件、参数、归档、扩容和失败恢复](docs/DEPLOYMENT.md#rocky-nfs)。
 
 ## 使用官方包自选版本
 
@@ -243,7 +275,7 @@ python3 k8s.py download --version v1.9.0 --asset k8s-addons-amd64.tar.gz --sha25
 | Cilium | 1.19.4，Kubernetes IPAM，VXLAN，保留 kube-proxy |
 | ingress-nginx | Chart 4.15.1，hostNetwork 80/443，NodePort 30080/30443 |
 | metrics-server | Chart 3.13.1，保留 kubelet TLS 验证 |
-| CSI Driver NFS | Chart 4.13.6，只安装驱动及客户端。自行提供 NFS Server、共享目录及 StorageClass |
+| CSI Driver NFS | Chart 4.13.6。默认安装驱动和客户端。Rocky 单机可加 `--data-disk` 部署常驻服务和默认存储类，已有共享可用 `--external-nfs` |
 
 ## 在已有集群上单独安装或升级 K9s
 
