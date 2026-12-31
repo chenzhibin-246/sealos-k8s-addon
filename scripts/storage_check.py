@@ -8,7 +8,23 @@ import re
 import secrets
 import stat
 
-from offline import ipv4, read, require
+from offline import ipv4, read, require, wait_for
+
+
+def marker_digest(marker):
+    return hashlib.sha256((marker + "\n").encode()).hexdigest()
+
+
+def mounted_marker(output, source, readonly):
+    """Read the actual mount in the probe container, not just the requested Pod spec."""
+    mount, _, marker = output.partition("\n")
+    fields = mount.split()
+    mode = "ro" if readonly else "rw"
+    require(len(fields) >= 4 and fields[:3] == [source, "/proof", "nfs4"]
+            and {"vers=4.1", mode} <= set(fields[3].split(",")),
+            f"测试 Pod 的实际 NFSv4.1 挂载来源或 {mode} 权限异常")
+    print("测试 Pod 实际挂载 NFSv4.1", source, mode, flush=True)
+    return marker
 
 
 def check_marker(share, directory, marker, *, cleanup=False):
@@ -30,6 +46,8 @@ def check_marker(share, directory, marker, *, cleanup=False):
             os.rmdir(root / directory)
     finally:
         os.close(folder)
+    print("NFS 数据盘标记", directory, "SHA256", marker_digest(marker),
+          "已核对并清理" if cleanup else "已核对", flush=True)
 
 
 def test(master, nodes, server, share, image, config, *, permanent=None):
@@ -55,6 +73,9 @@ def test(master, nodes, server, share, image, config, *, permanent=None):
 
     def use(name, node, cmd):
         user = (10001 if name == "writer" else 10002) if permanent else 65534
+        readonly = bool(permanent and name != "writer")
+        if permanent:
+            cmd = "grep ' /proof ' /proc/mounts; " + cmd
         create({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": ns},
                 "spec": {"nodeSelector": {"kubernetes.io/hostname": node},
                          "tolerations": [{"key": "node-role.kubernetes.io/control-plane",
@@ -64,8 +85,10 @@ def test(master, nodes, server, share, image, config, *, permanent=None):
                          "securityContext": {"runAsNonRoot": True, "runAsUser": user, "runAsGroup": user},
                          "containers": [{"name": "check", "image": image, "imagePullPolicy": "Never",
                                          "command": ["sh", "-ec", cmd],
-                                         "volumeMounts": [{"name": "storage", "mountPath": "/proof"}]}],
-                         "volumes": [{"name": "storage", "persistentVolumeClaim": {"claimName": "proof"}}]}})
+                                         "volumeMounts": [{"name": "storage", "mountPath": "/proof",
+                                                           "readOnly": readonly}]}],
+                         "volumes": [{"name": "storage", "persistentVolumeClaim": {
+                             "claimName": "proof", "readOnly": readonly}}]}})
         try:
             # A one-shot pod completes the actual I/O. Do not delete a sleeping
             # PID 1 after kubectl exec: that can leave a misleading Error event.
@@ -79,9 +102,11 @@ def test(master, nodes, server, share, image, config, *, permanent=None):
                     and containers[0]["state"].get("terminated", {}).get("exitCode") == 0,
                     "NFS 读写任务未正常结束 " + name)
             output = local("logs", name, "-c", "check")
+            if permanent:
+                output = mounted_marker(output, f"{server}:{share}/{volume}", readonly)
             require(output == marker, "NFS 读写标记不符")
             print("NFS CSI", name, node, "随机标记一致 Succeeded exit=0 SHA256",
-                  hashlib.sha256(output.encode()).hexdigest(), flush=True)
+                  marker_digest(output), flush=True)
         finally:
             local("delete", "pod", name, "--ignore-not-found", "--timeout=100s")
 
@@ -110,21 +135,27 @@ def test(master, nodes, server, share, image, config, *, permanent=None):
                 uid = local("get", "pvc", "proof", "-o", "jsonpath={.metadata.uid}")
                 pv = json.loads(k("get", "pv", volume, "-o", "json"))["spec"]
                 attrs = pv["csi"]["volumeAttributes"]
-                require(volume == "pvc-" + uid and pv["claimRef"]["uid"] == uid
+                require(re.fullmatch(r"pvc-[0-9a-f-]{36}", volume) and volume == "pvc-" + uid
+                        and pv["claimRef"]["uid"] == uid
                         and pv["csi"]["driver"] == "nfs.csi.k8s.io" and attrs["server"] == server
                         and attrs["share"] == share and attrs["onDelete"] == "archive",
                         "默认测试卷身份、共享或归档策略异常")
             print("NFS CSI Bound", volume)
             use("writer", nodes[master]["name"], f"umask 022; echo {marker} >/proof/test; sync; cat /proof/test")
-            for index, node in enumerate(readers):
-                use(f"reader-{index}", node, "cat /proof/test")
             if permanent:
                 check_marker(share, volume, marker)
+                # A deleted writer Pod alone does not prove kubelet has unmounted its volume.
+                wait_for("本机写入卷卸载 " + volume,
+                         lambda: volume not in Path("/proc/self/mountinfo").read_text(), 90)
+                print("写入卷已卸载，开始只读重挂", volume, flush=True)
+            for index, node in enumerate(readers):
+                use(f"reader-{index}", node, "cat /proof/test")
         finally:
             local("delete", "pvc", "proof", "--ignore-not-found", "--timeout=120s")
         if k("get", "pv", volume, "--ignore-not-found", "-o", "name"):
             k("wait", "--for=delete", "pv/" + volume, "--timeout=120s")
         if permanent:
+            require(not os.path.lexists(Path(share) / volume), "回收后原测试卷目录仍存在")
             check_marker(share, "archived-" + volume, marker, cleanup=True)
             print("NFS CSI 默认存储类、数据盘落点和归档已核对，已回收本次测试目录", permanent)
     print("NFS CSI 动态供给、重新挂载和回收通过", ns)

@@ -88,9 +88,11 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 
 - `fresh.SingleMaster` 仅允许本版分包中列出的系统指纹。装配阶段先验证原始 DEB、RPM 路径和摘要，再通过 `profiles.set_primary` 切换新工作目录的主依赖，最后生成 `manifest.json`。备用系统的依赖保留在 `host-profiles/`。原始归档、内置摘要、双机首装及重装的角色限制不变。
 - 单机预检和正式首装均复用工作目录的入口。遇到 `NOKEY 350d275d` 时核对锁定的 Rocky 系统清单。预检在私有 RPM 库验签和模拟，正式安装才允许导入发行公钥并重做 DNF 测试。旧版完整目录和常规扩容保留原有验签要求。
-- `nfs_disk.py` 和 `nfs_server.py` 内嵌到单文件。预检检查路径、工具、磁盘、导出和端口。选择本地存储的正式首装在集群通过验收后才进入 `nfs` 阶段，重新比对磁盘身份、集群 UID 和默认存储类。未选择存储时，预检和首装仍为 6、8 阶段。已有集群可通过 `setup-nfs` 单独操作。
-- `storage_check.test` 的临时存储类路径用于旧版专用共享验收。常驻路径省略 PVC 的 `storageClassName`，核对默认绑定、PV 的 CSI 参数、非 root 写入与重新挂载、宿主机文件及归档。不得删除常驻存储类或递归清理用户目录。
-- 本地运行 `python3 -B -m unittest discover -s tests -p test_nfs_storage.py -v` 和完整套件。实机按[存储部署](docs/DEPLOYMENT.md#rocky-nfs)操作。新盘测试只用可以销毁的空盘，复用现场用 `setup-nfs --check-only`，再用 `--verify-rw`。比较前后挂载 ID、UUID、服务启动时间、存储类 UID 和资源版本、集群 UID、原有 PV/PVC。不要在已有集群重放首装。
+- `nfs_disk.py`、`nfs_rpc.py`、`nfs_server.py` 依次内嵌。单机首装预检可能还没有 nfs-utils，依赖落地后才在 `nfs` 阶段检查本地 systemd 单元。外部共享和未选配存储的流程不启动本地服务。
+- `rpc_pipefs.target` 在手工卸载后仍可能为 active。校验真实挂载、文件系统类型和挂载单元，先准备 RPC 及 nfsdcld，再启动主服务。nfs-idmapd 绑定主服务，不能用它提前拉起未配置的 NFSD。复用服务时只补缺项。普通 `verify` 通过项目的磁盘保护文件识别本机常驻服务，只读检查。
+- [Linux 5.14 客户端跟踪初始化](https://github.com/torvalds/linux/blob/v5.14/fs/nfsd/nfs4recover.c#L1896-L1947) 可能回退到 UMH。辅助进程恢复后还要确认内核创建了 `nfsd/cld`，且 systemd 报告的 nfsdcld 主进程打开了同一设备和 inode 的 FIFO。普通操作不重启运行中的主服务。`setup-nfs --restart-nfs-if-idle` 只为[空闲维护](docs/DEPLOYMENT.md#nfs-recovery)提供显式授权。预演不改服务，正式操作在持锁状态下再次核对身份、配置、卷、目录、客户端、挂载和连接。若管道已出现则跳过重启。
+- `storage_check.test` 的临时存储类路径用于旧版专用共享验收。常驻路径省略 PVC 的 `storageClassName`，核对默认绑定、CSI 参数、容器内的实际 NFSv4.1 来源和权限，写入后等待本机卸载再只读重挂。仅清理与本次标记严格匹配的归档，保留常驻存储类及用户目录。
+- 本地运行 `python3 -B -m unittest discover -s tests -p 'test_nfs*.py' -v` 和完整套件。实机先用 `setup-nfs --check-only`，再用 `--verify-rw` 和 `verify`。比较前后挂载 UUID、服务 InvocationID、存储类 UID 和资源版本、集群 UID、原有 PV/PVC。健康主机不注入故障，不重放首装。更新单文件后同步检查手册第 5 节的入口摘要，不改历史发布清单。
 
 ### 单机分包首装与扩容回归
 

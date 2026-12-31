@@ -2,7 +2,9 @@
 
 [从零部署手册](docs/DEPLOYMENT.md) · [单机首装](#单台新主机安装) · [Rocky 单机与常驻 NFS](docs/DEPLOYMENT.md#rocky-nfs) · [双机首装](#使用官方包自选版本) · [增加 Master 或 Worker](#扩容现有集群)
 
-**v1.10.0 支持 Ubuntu 22.04 和 Rocky Linux 9.0 x86_64 单机首装。** 从 [v1.10.0 Release](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.10.0) 下载 [k8s.py](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.10.0/k8s.py)、[入口校验文件](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.10.0/k8s.py.sha256)、四个分包及各自的 `.sha256`，共 10 个文件。在 Master 上[校验并预检](docs/DEPLOYMENT.md#p04)。单机用 `install --offline-dir`，Rocky 单机可同时[部署 NFS Server 和默认存储类](docs/DEPLOYMENT.md#rocky-nfs)。双机用 `fresh --offline-dir`，首台 Master 仍需 Ubuntu 22.04。
+**本分支包含 Rocky 9.0 [NFS 辅助服务修复和验收](docs/DEPLOYMENT.md#nfs-recovery)。** 请使用同一提交的 [k8s.py](k8s.py) 和 [k8s.py.sha256](k8s.py.sha256)。[v1.10.0 Release](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.10.0) 的四个分包和各自的 `.sha256` 可复用，共 10 个安装文件。v1.10.0 已发布的脚本、总清单和 PDF 保持原样，其中没有本次修复。
+
+在 Master 上[校验并预检](docs/DEPLOYMENT.md#p04)。Ubuntu 22.04 或 Rocky 9.0 x86_64 单机用 `install --offline-dir`，Rocky 单机可同时[部署 NFS Server 和默认存储类](docs/DEPLOYMENT.md#rocky-nfs)。双机用 `fresh --offline-dir`，首台 Master 仍需 Ubuntu 22.04。
 
 [v1.10.0 部署手册 PDF](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.10.0/sealos-k8s-addon-v1.10.0-deployment.pdf) · [手册 SHA256](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.10.0/sealos-k8s-addon-v1.10.0-deployment.pdf.sha256) · [v1.10.0 安装文件及校验清单](releases/v1.10.0/README.md)
 
@@ -16,8 +18,8 @@
 | 已有集群补齐 NFS 或接入现有共享 | [`setup-nfs`](docs/DEPLOYMENT.md#rocky-nfs) | 在原 Master 上单独操作，支持 `--check-only` 和本机 `--verify-rw`，无需重装集群 |
 | 只检查两台新机 | `fresh --check-only` | 入口和 Worker 登录信息。带齐分包可检查制品和两端系统依赖 |
 | 两台新机离线首装 | [`fresh --offline-dir /opt/offline`](#使用官方包自选版本) | 同一套四包和新 Worker 登录信息。也可分别指定归档 |
-| 从 Release 取四个分包并首装 | [`fresh --split-release`](#从-github-获取四个分包) | v1.10.0 入口和新机登录信息。Master 访问不了 GitHub API 时自动改由 Worker 下载 |
-| 从分包清空并重建专用双节点集群 | [`roundtrip --split-release` 或 `roundtrip --offline-dir`](#分包重建双节点集群) | v1.10.0 入口、旧集群与 Worker 的 UID、已核实的 Worker 主机指纹 |
+| 从 Release 取四个分包并首装 | [`fresh --split-release`](#从-github-获取四个分包) | 当前入口和新机登录信息。Master 访问不了 GitHub API 时自动改由 Worker 下载 |
+| 从分包清空并重建专用双节点集群 | [`roundtrip --split-release` 或 `roundtrip --offline-dir`](#分包重建双节点集群) | 当前入口、旧集群与 Worker 的 UID、已核实的 Worker 主机指纹 |
 | 使用旧版完整包安装 | [`fresh --archive`](#双节点新机一键离线首装) | 同一次构建的入口、完整包、校验文件及可信 SHA256 |
 | 检查已有 Master 和 Worker | `check --worker-ip <Worker私网IP>` | 单文件，已配置本项目的部署密钥和主机信任 |
 | 查看集群状态 | `verify` | 正式任务的 `sealos-kit/` 或旧完整目录。加 `--k9s-ui` 核对实际 K9s 只读界面 |
@@ -111,13 +113,21 @@ python3 -I -B -u "$D/k8s.py" install --master-ip "$MASTER" --offline-dir "$D" \
   "${NFS[@]}" --format-empty-disk "$SERIAL"
 ```
 
-**已有集群**请使用 `setup-nfs`，先加 `--check-only`。首次配置新盘时按同样规则确认序列号。已有匹配配置可以直接复验。
+**已有集群**使用 `setup-nfs`。沿用上面的 `MASTER` 和 `NFS` 数组，把 `D` 指向经校验的当前脚本目录。旧集群可用独立目录，保留原安装工作目录。先预检，再按需补齐 RPC 挂载、`nfsdcld` 和 `nfs-idmapd`。首次配置新盘时按同样规则确认序列号。
 
 ```bash
 python3 -I -B -u "$D/k8s.py" setup-nfs --master-ip "$MASTER" "${NFS[@]}" --check-only
+```
+
+**确认预检结果后**，用临时默认 PVC 复验读写、卸载、只读重挂和归档。识别到本项目的常驻 NFS 配置时，普通 `verify` 也会只读检查辅助服务、内核跟踪管道和 NFSv4 RPC。
+
+```bash
 python3 -I -B -u "$D/k8s.py" setup-nfs --master-ip "$MASTER" "${NFS[@]}" --verify-rw
+python3 -I -B -u "$D/k8s.py" verify --master-ip "$MASTER"
 kubectl get sc
 ```
+
+默认不会重启已运行的 NFS 主服务。如果进程都已启动但仍缺少 `nfsd/cld`，按[空闲维护步骤](docs/DEPLOYMENT.md#nfs-recovery)核实后才考虑 `--restart-nfs-if-idle`。已有业务卷或客户端时先安排维护，不要删除业务资源来通过检查。
 
 删除 PVC 时会把后端目录改名为 `archived-pvc-*`，仍占用同一块盘。已有外部 NFS 共享可使用 `--external-nfs`，只创建存储类。请查看[准备条件、参数、归档、扩容和失败恢复](docs/DEPLOYMENT.md#rocky-nfs)。
 
@@ -185,7 +195,7 @@ python3 -I -B k8s.py fresh \
 
 ## 从 GitHub 获取四个分包
 
-使用 [v1.10.0 单文件入口](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/download/v1.10.0/k8s.py)，执行前用可信渠道提供的 SHA256 校验。`--split-release` 指定四个归档的发布版本。两台都是新机时，在 Ubuntu Master 上使用 root 执行以下命令。先通过 Worker 控制台运行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`，将独立核实的 `SHA256:…` 指纹存入 `WORKER_FINGERPRINT`。
+使用[当前单文件入口](k8s.py)，执行前用可信渠道提供的 SHA256 校验。`--split-release` 指定四个归档的发布版本。两台都是新机时，在 Ubuntu Master 上使用 root 执行以下命令。先通过 Worker 控制台运行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`，将独立核实的 `SHA256:…` 指纹存入 `WORKER_FINGERPRINT`。
 
 ```bash
 python3 -I -B -u /opt/kit/k8s.py fresh \
@@ -244,7 +254,7 @@ test ! -e /opt/sealos-kit &&
 
 ### 联网下载
 
-纯离线目标机无需执行本节。联网备料机可按[统一下载清单](docs/DEPLOYMENT.md#p04)获取 v1.10.0 的脚本、四个分包和对应校验文件，也可用已核实的 `k8s.py` 逐个下载分包。将 `SHA256` 设为可信来源提供的该文件摘要。旧版完整包省略 `--asset`，旧版增量包使用 `--overlay`。
+纯离线目标机无需执行本节。联网备料机可按[统一下载清单](docs/DEPLOYMENT.md#p04)获取当前脚本、v1.10.0 四个分包及对应校验文件，也可用已核实的 `k8s.py` 逐个下载分包。将 `SHA256` 设为可信来源提供的该文件摘要。旧版完整包省略 `--asset`，旧版增量包使用 `--overlay`。
 
 ```bash
 python3 k8s.py download --version v1.10.0 --asset k8s-addons-amd64.tar.gz --sha256 "$SHA256" --jobs 8

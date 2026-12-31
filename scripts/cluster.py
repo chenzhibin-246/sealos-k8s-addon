@@ -419,6 +419,7 @@ def verify(ip, tests=()):
     etcd(ip, nodes)
     wait_for("系统组件、DaemonSet 和 Metrics API", lambda: components(nodes), 300)
     host.check_images()
+    nfs_server.verify_managed()
     if k9s_tool.TARGET.is_file() and not k9s_tool.TARGET.is_symlink() and \
             host.digest(k9s_tool.TARGET) == k9s_tool.BINARY_SHA:
         k9s_tool.verify_binary(k9s_tool.TARGET)
@@ -791,9 +792,11 @@ def cli():
         if name in ("check", "install", "setup-nfs"):
             nfs_server.arguments(sub)
         if name == "setup-nfs":
+            sub.add_argument("--restart-nfs-if-idle", action="store_true",
+                             help="仅已有托管服务缺少 nfsd/cld 时，允许在确认无卷、数据和客户端后重启 NFS 一次")
             mode = sub.add_mutually_exclusive_group()
-            mode.add_argument("--check-only", "--plan", action="store_true", help="只读核对当前单机和存储计划")
-            mode.add_argument("--verify-rw", action="store_true", help="对现有本机默认存储类复验动态 PVC 和归档")
+            mode.add_argument("--check-only", "--plan", action="store_true", help="只读核对单机、存储及 RPC 辅助服务修复计划")
+            mode.add_argument("--verify-rw", action="store_true", help="补齐本机 NFS 依赖，复验默认 PVC 写入、重挂和归档")
         if name in ("check", "install"):
             sub.add_argument("--offline-dir", type=Path,
                              help="单机首装或预检，扫描四个本地分包和同名 .sha256。安装后保留任务目录中的 sealos-kit/")
