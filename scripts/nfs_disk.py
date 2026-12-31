@@ -117,14 +117,15 @@ def inspect_device(path):
     return dev, Disk(path, dev["maj:min"], serial, int(dev["size"]), dev["uuid"] or "")
 
 
-def check_blank(disk):
+def check_blank(disk, *, defer_fuser=False):
     # A failed probe is not evidence of an empty disk. No wipe or force flags.
     sigs = read("wipefs", "--no-act", "--noheadings", "--output", "TYPE", disk.path)
     probe = sp.run(["blkid", "-p", disk.path], capture_output=True, timeout=30)
     require(not sigs and probe.returncode == 2 and not probe.stdout and not probe.stderr,
             "磁盘含签名或无法确认空盘，拒绝格式化")
-    busy = sp.run(["fuser", "-s", disk.path], capture_output=True, timeout=30)
-    require(busy.returncode == 1 and not busy.stderr, "数据盘正在被进程使用或无法确认占用状态")
+    if not defer_fuser:
+        busy = sp.run(["fuser", "-s", disk.path], capture_output=True, timeout=30)
+        require(busy.returncode == 1 and not busy.stderr, "数据盘正在被进程使用或无法确认占用状态")
     fd = os.open(disk.path, os.O_RDONLY | os.O_EXCL | os.O_NOFOLLOW)
     try:
         number = os.fstat(fd).st_rdev
@@ -163,7 +164,7 @@ def check_fstab(text, disk, target):
     return matched
 
 
-def inspect(options, *, preview=False):
+def inspect(options, *, preview=False, defer_tools=False):
     target = options.path
     trusted(target.parent)
     require(not target.parent.exists() or (target.parent.is_dir() and
@@ -192,9 +193,18 @@ def inspect(options, *, preview=False):
                 "已有文件系统或挂载。只复用按 UUID 持久挂在指定路径的 XFS，绝不重新格式化")
         return disk, fstab
     require(not target.exists() or not any(target.iterdir()), "目标目录非空，禁止覆盖")
-    require(shutil.which("mkfs.xfs") and shutil.which("fuser"), "请先安装系统 xfsprogs 和 psmisc")
-    check_blank(disk)
-    run("mkfs.xfs", "-N", "-L", "k8s_nfs", disk.path, stdout=sp.DEVNULL)
+    # Only Jammy's early media check can defer missing binaries. mount() always
+    # repeats the complete inspection, including fuser and mkfs -N, before mkfs.
+    fuser, mkfs = shutil.which("fuser"), shutil.which("mkfs.xfs")
+    require(defer_tools or (mkfs and fuser), "请先安装系统 xfsprogs 和 psmisc")
+    if fuser:
+        check_blank(disk)
+    else:
+        check_blank(disk, defer_fuser=True)
+    if mkfs:
+        run("mkfs.xfs", "-N", "-L", "k8s_nfs", disk.path, stdout=sp.DEVNULL)
+    if not (mkfs and fuser):
+        print("缺少磁盘工具，先核对 Ubuntu 离线依赖，安装工具后必须重做完整磁盘检查", flush=True)
     print("无签名，抽样为空。确认数据可清除后才传 --format-empty-disk", disk.serial, flush=True)
     require(preview or options.confirm == disk.serial, "新盘需 --format-empty-disk 并填写预检显示的序列号")
     return disk, fstab

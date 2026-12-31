@@ -1,4 +1,4 @@
-"""Rocky 9 NFSv4 helper units. Only used for this installer's local server."""
+"""NFSv4 helper units. Only used for this installer's local server."""
 import os
 from pathlib import Path
 import stat
@@ -8,8 +8,18 @@ import time
 import nfs_disk as disk
 from offline import read, require, run
 
-PIPE = Path("/var/lib/nfs/rpc_pipefs")
-MOUNT = "var-lib-nfs-rpc_pipefs.mount"
+
+def pipe_location(release):
+    # Jammy's /etc/nfs.conf specifies /run/rpc_pipefs. Its systemd generator
+    # overrides the static vendor target, which still names the Rocky path.
+    values = dict(line.split("=", 1) for line in release.splitlines() if "=" in line)
+    if (values.get("ID", "").strip('"'), values.get("VERSION_ID", "").strip('"')) == ("ubuntu", "22.04"):
+        return Path("/run/rpc_pipefs"), "run-rpc_pipefs.mount"
+    return Path("/var/lib/nfs/rpc_pipefs"), "var-lib-nfs-rpc_pipefs.mount"
+
+
+OS_RELEASE = Path("/etc/os-release")
+PIPE, MOUNT = pipe_location(OS_RELEASE.read_text() if OS_RELEASE.is_file() else "")
 TARGET = "rpc_pipefs.target"
 TRACKER = "nfsdcld.service"
 IDMAP = "nfs-idmapd.service"
@@ -21,7 +31,7 @@ PROC = Path("/proc")
 
 
 def mounted():
-    """A target may remain active after an RPM reinstall and manual unmount."""
+    """A target may remain active after a reinstall and manual unmount."""
     disk.trusted(PIPE)
     mounts = [row for row in MOUNTINFO.read_text().splitlines() if row.split()[4] == str(PIPE)]
     require(len(mounts) <= 1, f"{PIPE} 有重叠挂载，拒绝操作")
@@ -45,7 +55,7 @@ def states():
     for name in UNITS:
         p = units.get(name, {})
         require(p.get("LoadState") == "loaded" and p.get("ActiveState") in ("active", "inactive", "failed"),
-                f"{name} 缺失、被屏蔽或状态不稳定，请检查 nfs-utils 和 systemctl status {name}")
+                f"{name} 缺失、被屏蔽或状态不稳定，请检查 NFS 服务包和 systemctl status {name}")
     mount = units[MOUNT]
     require((mount.get("Where"), mount.get("What"), mount.get("Type")) ==
             (str(PIPE), "sunrpc", "rpc_pipefs"), f"{MOUNT} 配置不匹配，拒绝操作")
@@ -141,7 +151,7 @@ def verify(server):
         run("rpcinfo", "-n", "2049", "-t", server, "100003", "4", stdout=sp.DEVNULL, timeout=10)
     except (OSError, sp.SubprocessError) as exc:
         raise RuntimeError(f"{server}:2049 NFSv4 RPC 探测失败，请检查 rpcinfo 和 nfs-server") from exc
-    print("NFSv4 RPC 2049、rpc_pipefs 挂载、nfsd/cld 管道和辅助服务通过", TRACKER, IDMAP, flush=True)
+    print("NFSv4 RPC 2049、rpc_pipefs 挂载、nfsd/cld 管道和辅助服务通过", PIPE, TRACKER, IDMAP, flush=True)
 
 
 def finish(server):

@@ -304,7 +304,10 @@ def check_packages(source, explicit=None):
                 "Linux 依赖包 SHA256 不符，" + linux_packages.HELP)
     else:
         require(not explicit, "--packages-sha256 只用于 Linux 依赖压缩包")
-        linux_packages.inspect(source, addons())
+        pins = addons()
+        if (source / "deb/nfs-server").exists():
+            pins = linux_packages.extended(pins)
+        linux_packages.inspect(source, pins)
 
 
 def unpack_pinned(source, folder, prefix, pins, limit):
@@ -328,9 +331,26 @@ def stage_packages(source, kit, explicit=None):
     pins = addons()
     if not source.name.endswith(".tar.gz"):
         require(not explicit, "--packages-sha256 只用于 Linux 依赖压缩包")
+        if (source / "deb/nfs-server").exists():
+            pins = linux_packages.extended(pins)
         linux_packages.stage(source, kit, pins)
         return
     check_packages(source, explicit)
+    # Select between two complete, independently pinned layouts. Do not trust
+    # hashes from the supplied manifest or admit arbitrary extra DEBs.
+    extra = linux_packages.extended(pins)
+    with tarfile.open(source, "r|gz") as archive:
+        left = 128 * 1024**2
+        count = len(linux_packages.layout(extra)) + 1
+        for index, member in enumerate(archive):
+            require(index < count and member.isfile() and not member.issparse() and 0 < member.size <= left,
+                    "系统依赖归档多余或异常条目")
+            left -= member.size
+            if member.name == linux_packages.DIRECTORY + "/SHA256SUMS":
+                expected = linux_packages.checksums(extra).encode("ascii")
+                if member.size == len(expected) and archive.extractfile(member).read() == expected:
+                    pins = extra
+                break
     files = {path: pins[n] for path, n in linux_packages.layout(pins).items()}
     files["SHA256SUMS"] = hashlib.sha256(linux_packages.checksums(pins).encode("ascii")).hexdigest()
     with tempfile.TemporaryDirectory(dir=kit.parent) as tmp:

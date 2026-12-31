@@ -14,9 +14,33 @@ python3 -B -m unittest discover -s tests -v
 
 默认交付目录包含独立的 `k8s.py`、原始 Sealos 二进制归档、Kubernetes OCI 镜像 tar、`k8s-addons-amd64.tar.gz`、`linux-packages-amd64.tar.gz` 和五个同名 SHA256 文件。请直接交付目录内容，保持四个归档独立。大文件不进 Git。客户命令见 [README](README.md#使用官方包自选版本)。
 
+<a id="jammy-media"></a>
+
+## 从已发布的 Linux 分包补齐 Ubuntu 22.04 依赖
+
+在联网备料机的本版源码根目录执行。输入为 v1.10.1 的 `linux-packages-amd64.tar.gz` 及同名 `.sha256`。以下步骤只生成新的 Linux 分包和它的校验文件，供[第 4 节](docs/DEPLOYMENT.md#p04)使用。输出目录须为新路径。部署机不需要 Git、构建工具、镜像站或联网 APT。
+
+```bash
+(
+  set -eu
+  SRC=/mnt/v1.10.1
+  OUT=/mnt/jammy-media
+  FILE=linux-packages-amd64.tar.gz
+  (cd "$SRC" && sha256sum -c "$FILE.sha256" &&
+    echo "f906531ece6daf211f295f527d04545ef62441f257b6c83d3ee97d398cb34798  $FILE" | sha256sum -c -)
+  python3 -B scripts/build-kit.py --linux-from "$SRC/$FILE" --download -o "$OUT"
+  (cd "$OUT" && sha256sum -c "$FILE.sha256" &&
+    echo "377bb4d32c1f52a659f45374477e07866b3bd4591fa2d3224b93e258a845ee04  $FILE" | sha256sum -c -)
+)
+```
+
+- 已有原始 DEB 缓存时，把 `--download` 替换为 `--debs /mnt/jammy-debs`。也可与 `--download` 同用，只下载缺项。支持 `--mirror https://镜像站/ubuntu`。路径和摘要固定在 [ubuntu-22.04-nfs.lock](scripts/ubuntu-22.04-nfs.lock)，更新时应先以 Ubuntu 发行密钥核验 Jammy 的 InRelease，再核对索引摘要及包名、版本、架构、原始 DEB 摘要。上游轮换后使用留存的同摘要原包。
+- 新增的 19 个 DEB 包括 `xfsprogs`、`psmisc` 及配套库和工具。原包中的 `nfs-kernel-server` 与 `nfs-common` 同为 `1:2.6.1-1ubuntu1.2`，复用原始字节。新布局为 `deb/` 的 6 个基础包、`deb/nfs-server/` 的 20 个可选包、`rpm/` 的 17 个原包和 `SHA256SUMS`。原 `deb/nfs-check/` 布局和新版布局各自按内置清单严格验证。
+- 保留三个原始归档和对应校验文件。将新版入口及其校验文件、新版 Linux 分包及其校验文件与这六个文件放在同一目录。无需修改历史发版校验清单，也不要把旧的同名分包混入交付目录。
+
 ## 从历史版本提取配套文件
 
-客户自备官方 CLI 和 Kubernetes 镜像时，维护者可直接从已有的 v1.6.0 或 v1.7.0 完整包导出配套文件，也可用 v1.7.0 的 `sealos-addons-amd64.tar` 作为输入。以下命令生成组件归档、Linux 依赖归档及同名校验文件。另附本版入口、两个官方归档及各自校验文件即可安装。
+客户自备官方 CLI 和 Kubernetes 镜像时，维护者可直接从已有的 v1.6.0 或 v1.7.0 完整包导出配套文件，也可用 v1.7.0 的 `sealos-addons-amd64.tar` 作为输入。以下旧包提取命令保留原系统包布局。Ubuntu 本机常驻 NFS 交付需同时加 `--debs /mnt/jammy-debs` 或 `--download` 补齐依赖。
 
 ```bash
 python3 -B scripts/build-kit.py --addons-from /mnt/v1.7.0/sealos-kit-amd64.tar -o /mnt/components
@@ -24,7 +48,7 @@ python3 -B scripts/build-kit.py --addons-from /mnt/v1.7.0/sealos-kit-amd64.tar -
 (cd /mnt/components && sha256sum -c linux-packages-amd64.tar.gz.sha256)
 ```
 
-`scripts/addons.lock` 锁定 44 个路径和摘要。15 项进入组件 tar，24 个实际软件包由 `scripts/linux_packages.py` 导出。另有 4 份旧版主机清单在私有工作目录按锁定内容还原，1 份安装辅助脚本由入口内嵌。构建和安装都核对受信来源。客户自选的 CLI 和集群镜像按各自独立摘要校验。更换组件或系统包需同步审核内置清单、架构、签名、依赖及兼容性。
+`scripts/addons.lock` 锁定 44 个路径和摘要。15 项进入组件 tar，24 个原始软件包由 `scripts/linux_packages.py` 导出。新版 Linux 分包还会加入 Jammy 锁定清单中的 19 项，合计 43 个软件包。另有 4 份旧版主机清单在私有工作目录按锁定内容还原，1 份安装辅助脚本由入口内嵌。构建和安装都核对受信来源。客户自选的 CLI 和集群镜像按各自独立摘要校验。更换组件或系统包需同步审核内置清单、架构、签名、依赖及兼容性。
 
 `scripts/official.py` 在私有目录生成版本记录。Master 子进程和 Worker 临时入口根据同一个选择重算清单。指定四个归档时按内容检查角色，禁止用旧混合包替代组件包。旧版目录复用只提取清单内的配套文件。保留原有 `--archive` 与同版入口的校验规则。
 
@@ -33,7 +57,7 @@ python3 -B scripts/build-kit.py --addons-from /mnt/v1.7.0/sealos-kit-amd64.tar -
 在备料机从仓库根目录执行，使用 Python 3.9+。Git 源码不包含大镜像。需要已有的 [v1.0.0 原始制品](https://github.com/chenzhibin-246/sealos-k8s-addon/releases/tag/v1.0.0) 或其解包目录。如果发布页只有版本说明，请使用保存的原始 tar.gz 或从首节点复用 `/opt/sealos-k8s-offline`。打包器验证固定的原始归档或内层清单和全部文件，仅复制清单内路径。
 
 ```bash
-# 使用本地原包，联网下载并校验 K9s、NFS 验收工具、6 个 Ubuntu 依赖和 17 个 Rocky RPM
+# 使用本地原包，联网下载并校验 K9s、26 个 Ubuntu DEB 和 17 个 Rocky RPM
 python3 scripts/build-kit.py --release ./sealos-k8s-offline-amd64.tar.gz --download
 
 # 备选方式，已有原始解包目录、K9s 官方归档、DEB 与 RPM 缓存，全程不联网
@@ -48,7 +72,7 @@ python3 scripts/build-kit.py --overlay --download
 
 默认输出为新目录 `sealos-offline-amd64/`。`-o` 只接受新目录，只有 `--overlay` 输出单个 tar。先在临时目录校验输入并组装，成功后再写入目标位置。每个归档都有同名 `.sha256`。分包构建需同时准备 Ubuntu 和 Rocky 两份缓存。可用 `--host-packages DIR` 及 `--extra-host-packages DIR` 从历史工作目录复用对应依赖，内容需与内置清单一致。
 
-`--download` 仅用于备料机。使用 `--k9s-archive` 可直接提供本地 [K9s v0.60.0 Linux amd64 归档](https://github.com/derailed/k9s/releases/download/v0.60.0/k9s_Linux_amd64.tar.gz)。`scripts/k9s_tool.py` 固定归档和程序的 SHA256。Ubuntu 下载源支持 `--mirror https://镜像站/ubuntu`。`--debs` 仅匹配六个固定摘要的主机依赖，`--nfs-deb` 指定独立的验收工具。依赖归档中的 `linux-packages/deb/nfs-check/` 只供跨节点 NFS 验收时临时解包，不交给 APT。
+`--download` 仅用于备料机。使用 `--k9s-archive` 可直接提供本地 [K9s v0.60.0 Linux amd64 归档](https://github.com/derailed/k9s/releases/download/v0.60.0/k9s_Linux_amd64.tar.gz)。`scripts/k9s_tool.py` 固定归档和程序的 SHA256。Ubuntu 下载源支持 `--mirror https://镜像站/ubuntu`。`--debs` 按摘要匹配基础包、补充依赖和 NFS 服务包。也可用 `--nfs-deb` 指定同一份服务包。双节点临时 NFS 验收仍然只解包，不安装常驻服务。
 
 `scripts/rocky-9.0-x86_64.lock` 固定了这次 Rocky 云镜像的 RPM 路径和摘要。该镜像报告 9.0，部分已装库来自 EL9.3。清单包含匹配这组库的 openldap-compat、sssd-nfs-idmap 和签名的 socat。可用 `--rocky-mirror` 指定保留相同目录结构的镜像站。建议保存完整缓存以免上游版本轮换。常规扩容要求 Worker 已信任发行版签名密钥。双机正式首装可在严格验证后修复缺失的 Rocky 9 正式公钥。预检使用 rpmkeys 和关闭所有仓库及插件的 DNF 测试事务，匹配的已装版本复用，不自动替换冲突版本。
 
@@ -84,15 +108,29 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 
 ## 开发和测试
 
-### Rocky 9.0 单机首装与常驻 NFS
+### Ubuntu 22.04 和 Rocky 9.0 单机首装与常驻 NFS
 
 - `fresh.SingleMaster` 仅允许本版分包中列出的系统指纹。装配阶段先验证原始 DEB、RPM 路径和摘要，再通过 `profiles.set_primary` 切换新工作目录的主依赖，最后生成 `manifest.json`。备用系统的依赖保留在 `host-profiles/`。原始归档、内置摘要、双机首装及重装的角色限制不变。
 - 单机预检和正式首装均复用工作目录的入口。遇到 `NOKEY 350d275d` 时核对锁定的 Rocky 系统清单。预检在私有 RPM 库验签和模拟，正式安装才允许导入发行公钥并重做 DNF 测试。旧版完整目录和常规扩容保留原有验签要求。
-- `nfs_disk.py`、`nfs_rpc.py`、`nfs_server.py` 依次内嵌。单机首装预检可能还没有 nfs-utils，依赖落地后才在 `nfs` 阶段检查本地 systemd 单元。外部共享和未选配存储的流程不启动本地服务。
+- Ubuntu 本机存储在 `dependencies` 阶段用空源 APT 模拟基础包和存储包的联合事务。独立补装也先预演，实际安装复核 DEB 摘要、元数据和待变更清单。禁下载、删除和替换已装版本。普通客户端只允许补齐缺少的基础库。Worker、外部共享和未选配存储的流程均不安装常驻服务。
+- `ubuntu_nfs.py` 在本机存储阶段为服务包安装临时设置仅针对 NFS 的 `policy-rc.d`，拒绝覆盖现有策略，结束时核对文件身份并撤销。先确认 2049 仍为空闲，再严格复查设备、挂载和工具。Jammy 使用 `/run/rpc_pipefs`，Rocky 使用 `/var/lib/nfs/rpc_pipefs`。两者共享同一个 `nfs_disk.py`、`nfs_rpc.py`、`nfs_server.py` 和 `storage_check.py`。
 - `rpc_pipefs.target` 在手工卸载后仍可能为 active。校验真实挂载、文件系统类型和挂载单元，先准备 RPC 及 nfsdcld，再启动主服务。nfs-idmapd 绑定主服务，不能用它提前拉起未配置的 NFSD。复用服务时只补缺项。普通 `verify` 通过项目的磁盘保护文件识别本机常驻服务，只读检查。
 - [Linux 5.14 客户端跟踪初始化](https://github.com/torvalds/linux/blob/v5.14/fs/nfsd/nfs4recover.c#L1896-L1947) 可能回退到 UMH。辅助进程恢复后还要确认内核创建了 `nfsd/cld`，且 systemd 报告的 nfsdcld 主进程打开了同一设备和 inode 的 FIFO。普通操作不重启运行中的主服务。`setup-nfs --restart-nfs-if-idle` 只为[空闲维护](docs/DEPLOYMENT.md#nfs-recovery)提供显式授权。预演不改服务，正式操作在持锁状态下再次核对身份、配置、卷、目录、客户端、挂载和连接。若管道已出现则跳过重启。
 - `storage_check.test` 的临时存储类路径用于旧版专用共享验收。常驻路径省略 PVC 的 `storageClassName`，核对默认绑定、CSI 参数、容器内的实际 NFSv4.1 来源和权限，写入后等待本机卸载再只读重挂。仅清理与本次标记严格匹配的归档，保留常驻存储类及用户目录。
 - 本地运行 `python3 -B -m unittest discover -s tests -p 'test_nfs*.py' -v` 和完整套件。实机先用 `setup-nfs --check-only`，再用 `--verify-rw` 和 `verify`。比较前后挂载 UUID、服务 InvocationID、存储类 UID 和资源版本、集群 UID、原有 PV/PVC。健康主机不注入故障，不重放首装。更新单文件后同步检查手册第 5 节的入口摘要，不改历史发布清单。
+
+#### Ubuntu 22.04 单机验收基线
+
+本次验证使用 Ubuntu 22.04.4 LTS amd64、5.15 通用内核、Python 3.10、独立 300 GiB 无签名空盘。按[相同的单机存储命令](docs/DEPLOYMENT.md#local-nfs)验证，留存以下结果供后续回归对照。
+
+| 核对内容 | 实测结果 |
+| --- | --- |
+| 预检与安装 | 错误序列号被拒。带包预检 6/6，正式安装 9/9，四次公网 HTTPS 阻断探测生效，结束后移除临时规则 |
+| 软件变更 | 本机已有磁盘工具。仅新增 6 个基础包和 1 个服务包，无升级或删除。另用 dpkg 状态副本离线模拟同时缺失 `xfsprogs`、`psmisc` 和 `libinih1` 的情况 |
+| Kubernetes | v1.33.6 单节点 Ready，4 个 Chart 部署成功，14 个 Pod、20 个容器就绪，网络请求 6/6 |
+| 存储 | XFS 按 UUID 挂载。默认 `nfs-client` 经 NFSv4.1 写入、卸载、只读重挂并核对归档，首装和 `setup-nfs --verify-rw` 复验均通过 |
+| 独立复验 | 两个非 root Pod 在同一个 RWX 卷上完成 4 MiB 随机数据写入和回执，卸载后切换第三个 UID 只读重挂。宿主机、Pod 和归档的 SHA256 一致，清理后未遗留测试资源 |
+| 重复执行 | 集群和节点 UID、文件系统 UUID、存储类 UID 与资源版本、6 个配置文件及 4 个 systemd 单元的 InvocationID 均不变 |
 
 ### 单机分包首装与扩容回归
 
@@ -100,7 +138,7 @@ python3 -B -u k8s.py verify --master-ip "$master" --smoke --k9s-ui </dev/null
 
 - `cluster.cli` 在获取集群操作锁之前分派带 `--offline-dir` 的 `install` 和 `check`。外层任务复用 `roundtrip.launch` 的任务锁和报告机制。工作目录内的入口执行普通 `check`、`install`、`verify --k9s-ui`，不再传入 `--offline-dir`，避免递归和锁重入。
 - `fresh.Installer` 共用介质装配、版本和 Chart 检查、首台控制面安装与身份复核。`SingleMaster` 不请求 Worker 凭据，不下载、不走删除路径。预检用临时目录，正式安装保留 `sealos-kit/official.lock`、入口、两套系统依赖和镜像。入口只从内嵌资源组装，输入目录中的其他 Python 文件不参与执行。
-- 运行 `python3 -B -m unittest discover -s tests -p test_single_master.py -v`。测试使用小型模拟归档和主机替身，覆盖单机 6 阶段预检与 8 阶段首装、错误归档、身份漂移、回收隔离、K9s 验收以及扩容传输文件选择。再运行完整套件检查双机 15 阶段和旧版完整包路径。
+- 运行 `python3 -B -m unittest discover -s tests -p test_single_master.py -v`。测试使用小型模拟归档和主机替身，覆盖单机 6 阶段预检与 8 阶段首装、错误归档、身份漂移、回收隔离、K9s 验收以及扩容传输文件选择。再运行 `python3 -B -m unittest discover -s tests -p test_ubuntu_nfs.py -v` 检查 Jammy 离线包、服务启动保护和旧版兼容。带存储单机正式报告应为 9/9。再运行完整套件检查双机 15 阶段和旧版完整包路径。
 - 实机回归时，从空白 Ubuntu 22.04 x86_64 Master 及已校验的四个分包开始。按[单机首装](docs/DEPLOYMENT.md#p06)核对总结果、6/6 网络请求、K9s 节点和 Pod、工作目录及临时网络规则恢复。再按[扩容步骤](docs/DEPLOYMENT.md#p14)预演并增加 Rocky Worker、两台 Ubuntu Master。检查加入前后 `kube-system` UID 和原 Master Node UID 未变、新增角色、etcd 投票成员及端点、节点 Ready 与网络测试。此回归不需要重建原集群。
 
 ### 单文件清理和原地扩容

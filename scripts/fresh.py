@@ -16,6 +16,7 @@ import access
 import cluster as c
 import linux_packages
 import nfs_server
+import ubuntu_nfs
 import offline as host
 import official
 import profiles
@@ -152,10 +153,12 @@ class Installer(rt.Workflow):
             result = {"单文件 SHA256": self.files["k8s.py"],
                       "配套组件": f"内置清单 {len(official.addons())} 个文件 SHA256 均通过"}
             if packages:
-                self.fixture_origin = "Linux 依赖目录，deb/nfs-check"
-                paths = linux_packages.layout(official.addons())
+                upgraded = (self.kit / linux_packages.SUPPORT).is_dir()
+                self.fixture_origin = "Linux 依赖目录，" + ("deb/nfs-server" if upgraded else "deb/nfs-check")
+                pins = official.addons()
+                paths = linux_packages.layout(linux_packages.extended(pins) if upgraded else pins)
                 result["配套组件"] = f"{len(official.component_pins())} 个独立组件文件 SHA256 均通过"
-                result["Linux 依赖"] = (f"DEB {sum(n.endswith('.deb') for n in paths)} 个（含 NFS 验收专用 1 个），"
+                result["Linux 依赖"] = (f"DEB {sum(n.endswith('.deb') for n in paths)} 个（含独立 NFS 服务包），"
                                       f"RPM {sum(n.endswith('.rpm') for n in paths)} 个，格式和 SHA256 均通过")
         else:
             result = super().integrity()
@@ -642,6 +645,10 @@ class SingleMaster(Installer):
         if preview:
             method = "Rocky 9 临时 RPM 库"
         result = {"系统依赖": method + " 离线事务模拟通过，已核对 K9s 及 Sealos CLI"}
+        if not rocky and self.a.storage and self.a.storage.device:
+            with (self.root / "ubuntu-nfs-check.log").open("x") as log, redirect_stdout(log):
+                ubuntu_nfs.provision(self.kit, preview=True, fresh=True)
+            result["Ubuntu 本机 NFS"] = "本地 DEB、存储工具及 NFS 服务 APT 事务模拟通过"
         if preview:
             result["Rocky 公钥"] = "系统缺少 350d275d。仅临时验签，正式安装时复核后再导入"
             print(result["Rocky 公钥"], flush=True)

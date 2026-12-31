@@ -10,8 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cluster as c
 import fresh
 import linux_packages as linux
@@ -20,6 +19,7 @@ import offline as host
 import roundtrip as rt
 from test_official import REF, archive, example_pins, oci
 
+ROOT = Path(__file__).resolve().parents[1]
 M = "192.168.7.10"
 W = "192.168.7.20"
 IP = ["--master-ip", M]
@@ -334,7 +334,51 @@ class SingleMaster(unittest.TestCase):
                 self.assertIn("已导入", job.report.data["details"]["Rocky 公钥"])
                 self.assertEqual(job.guard.call_args_list[-1], call(M, "off"))
 
-    def test_disk_drift_stops_install_and_nfs_failure_preserves_kit(self):
+    def test_jammy_local_nfs_runs_offline_plan_before_install(self):
+        o = fresh.nfs_server.Options(M, M, Path("/data/tenant/nfs"), "/dev/vdb", "SN1", "teams")
+        device = Mock(path="/dev/vdb", size=100, serial="SN1")
+        with patch.object(fresh.nfs_server, "preflight", return_value=device), \
+                patch.object(fresh.ubuntu_nfs, "provision") as plan, \
+                patch.object(fresh.nfs_server, "setup", return_value={"存储": "verified"}) as setup:
+            for preview in (True, False):
+                job = self.make_job(preview, storage=o)
+                job.run()
+                stages = list(job.report.data["stages"])
+                self.assertEqual(len(stages), 6 if preview else 9)
+                plan.assert_called_once_with(job.kit, preview=True, fresh=True)
+                self.assertIn("Ubuntu 本机 NFS", job.report.data["details"])
+                if preview:
+                    setup.assert_not_called()
+                    plan.reset_mock()
+                else:
+                    self.assertEqual(stages[-3:], ["verify", "nfs", "cleanup"])
+                    setup.assert_called_once_with(o, expected=device, cluster_uid="cluster-uid",
+                                                  base=job.kit / official.BASE)
+
+    def test_missing_jammy_dependencies_stop_before_install(self):
+        o = fresh.nfs_server.Options(M, M, Path("/data/nfs"), "/dev/vdb", "SN1", "nfs-client")
+        with patch.object(fresh.nfs_server, "preflight", return_value=Mock()), \
+                patch.object(fresh.ubuntu_nfs, "provision", side_effect=RuntimeError("offline DEB")), \
+                patch.object(fresh.nfs_server, "setup") as setup:
+            job = self.make_job(storage=o)
+            with self.assertRaisesRegex(RuntimeError, "offline DEB"):
+                job.run()
+            self.assertNotIn("install", job.report.data["stages"])
+            self.assertEqual(job.guard.call_args_list, [call(M, "check")])
+            setup.assert_not_called()
+
+    def test_external_nfs_never_selects_jammy_local_server(self):
+        o = fresh.nfs_server.Options(M, W, Path("/external/nfs"), None, None, "shared")
+        with patch.object(fresh.nfs_server, "preflight", return_value=None), \
+                patch.object(fresh.ubuntu_nfs, "provision") as plan, \
+                patch.object(fresh.nfs_server, "setup", return_value={"存储": "external"}):
+            job = self.make_job(storage=o)
+            job.run()
+            self.assertEqual(len(job.report.data["stages"]), 9)
+            plan.assert_not_called()
+
+    @patch.object(fresh.ubuntu_nfs, "provision")
+    def test_disk_drift_stops_install_and_nfs_failure_preserves_kit(self, plan):
         o = fresh.nfs_server.Options(M, M, Path("/data/tenant/nfs"), "/dev/vdb", "SN1", "teams")
         with patch.object(fresh.nfs_server, "preflight", side_effect=[Mock(), Mock()]), \
                 patch.object(fresh.nfs_server, "setup") as setup:

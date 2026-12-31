@@ -2,7 +2,7 @@
 from pathlib import Path
 import shutil
 
-from offline import NFS_DEB, digest, require
+from offline import NFS_DEB, digest, require, resource
 
 DIRECTORY = "linux-packages"
 ARCHIVE = "linux-packages-amd64.tar.gz"
@@ -11,11 +11,28 @@ PROFILES = {
     "rpm": ("host-profiles/rocky-9.0-x86_64/host-packages", "rocky\n9.0\nx86_64\n"),
 }
 NFS = "tools/" + NFS_DEB
+SUPPORT = "tools/ubuntu-nfs"
+JAMMY_LOCK = "ubuntu-22.04-nfs.lock"
 HELP = f"请提供 {ARCHIVE} 和同名 .sha256，或用 --packages-dir 指定完整的 linux-packages 目录"
 
 
+def jammy_files():
+    """Additional Jammy DEBs, outside the normal node/Worker installation profile."""
+    return {path: sha for sha, path in
+            (line.split("  ") for line in resource(JAMMY_LOCK).splitlines())}
+
+
+def extended(pins):
+    return {**pins, **{SUPPORT + "/" + Path(path).name: sha for path, sha in jammy_files().items()}}
+
+
 def layout(pins):
-    paths = {"deb/nfs-check/" + NFS_DEB: NFS}
+    # Older releases carry the same signed server DEB as a disposable fixture.
+    extra = [n for n in pins if n.startswith(SUPPORT + "/")]
+    folder = "deb/nfs-server/" if extra else "deb/nfs-check/"
+    paths = {folder + NFS_DEB: NFS}
+    for name in extra:
+        paths[folder + Path(name).name] = name
     for kind, (profile, _) in PROFILES.items():
         for name in pins:
             if name.startswith(profile + "/packages/"):
@@ -50,7 +67,8 @@ def inspect(folder, pins):
         name = path.relative_to(folder).as_posix()
         require(not path.is_symlink(), f"系统依赖中不允许链接 {name}，" + HELP)
         if path.is_dir():
-            require(name in ("deb", "deb/nfs-check", "rpm"), f"多余的系统包目录 {name}，" + HELP)
+            require(name in {str(Path(n).parent) for n in expected} | {"deb", "rpm"},
+                    f"多余的系统包目录 {name}，" + HELP)
             continue
         require(path.is_file() and name in expected, f"系统包放错目录或文件不在清单中 {name}，" + HELP)
         found.add(name)

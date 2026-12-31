@@ -44,7 +44,7 @@ MANIFEST = "8aff53f822c3bc35f972849300b99d2b436d4b3f72ee75c60b8c36ac47f04764"
 STATE = Path("/var/lib/sealos-k8s-setup")
 KEY = Path("/root/.ssh/id_sealos-install")
 SYSCTL = Path("/etc/sysctl.d/99-sealos-k8s-preflight.conf")
-# Extracted solely for the disposable Jammy NFS fixture, never installed by APT.
+# Also used for the opt-in permanent Jammy server. Never a generic node dependency.
 NFS_DEB = "nfs-kernel-server_2.6.1-1ubuntu1.2_amd64.deb"
 NFS_SHA = "45d38cb8e10bfa42aba149067a6ed31b1741e679a5903f3b3c164b1a93dfc35c"
 FORWARD = "net.ipv4.ip_forward = 1\n"
@@ -292,12 +292,14 @@ def host_check(ip, final=False):
         "--cni", "cilium", "--ingress-hostnetwork", *(["--check-nfs"] if final else []))
 
 
+APT_OFFLINE = ("-o", "Dir::Etc::sourcelist=/dev/null", "-o", "Dir::Etc::sourceparts=-",
+               "--no-download", "--no-remove", "--no-install-recommends")
+
+
 def deb_preview(debs):
     """Report APT's actual transaction, including transitive dependencies, without installing."""
     try:
-        preview = read("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o",
-                       "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
-                       "--no-install-recommends", "-s", "install", *debs,
+        preview = read("apt-get", *APT_OFFLINE, "-s", "install", *debs,
                        env={**os.environ, "LC_ALL": "C"})
     except sp.CalledProcessError as exc:
         print(exc.stdout or "", flush=True)
@@ -305,6 +307,15 @@ def deb_preview(debs):
     print(preview, flush=True)
     pending = re.findall(r"^Inst ([a-z0-9.+:-]+) ", preview, re.M)
     print("离线依赖待处理 DEB", ", ".join(pending) or "无", flush=True)
+    return pending
+
+
+def client_libraries():
+    # The optional pool is not in the bootstrap files transferred to Workers.
+    if ENTRY and (KIT / "tools/ubuntu-nfs").is_dir():
+        import ubuntu_nfs
+        return ubuntu_nfs.libraries(KIT, ubuntu_nfs.installed(), client=True)
+    return []
 
 
 def preflight(ip, master=None, *, fresh=False, repair=False):
@@ -323,7 +334,7 @@ def preflight(ip, master=None, *, fresh=False, repair=False):
     run("bash", BASE / "install-host-packages-offline.sh", "--check", DEPS)
     debs = sorted((DEPS / "packages").glob("*.deb"))
     if debs:
-        deb_preview(debs)
+        deb_preview(debs + client_libraries())
     else:
         try:
             rpm_packages(test=True)
@@ -406,15 +417,10 @@ def rpm_packages(test):
         run(*cmd, "install", *new)
 
 
-def install_host_packages():
-    cmd = ("bash", BASE / "install-host-packages-offline.sh", "--install", DEPS)
-    debs = sorted((DEPS / "packages").glob("*.deb"))
-    if not debs:
-        rpm_packages(test=False)
-        return
+@contextmanager
+def deb_cache(debs):
     # Jammy's APT --no-download skips even the file transport. Supply the
     # verified archives in a private cache, using the version *with* its epoch.
-    verify_files(DEPS, host=True)
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="sealos-apt.") as tmp:
         cache = Path(tmp) / "archives"
         (cache / "partial").mkdir(parents=True)
@@ -427,7 +433,23 @@ def install_host_packages():
             shutil.copyfile(deb, dest)
         config = Path(tmp) / "apt.conf"
         config.write_text(f'Dir::Cache::archives "{cache}/";\n')
-        run(*cmd, env={**os.environ, "APT_CONFIG": str(config)})
+        yield {**os.environ, "APT_CONFIG": str(config), "DEBIAN_FRONTEND": "noninteractive",
+               "NEEDRESTART_MODE": "l"}
+
+
+def install_host_packages():
+    cmd = ("bash", BASE / "install-host-packages-offline.sh", "--install", DEPS)
+    debs = sorted((DEPS / "packages").glob("*.deb"))
+    if not debs:
+        rpm_packages(test=False)
+        return
+    verify_files(DEPS, host=True)
+    extra = client_libraries()
+    if extra:
+        deb_preview(debs + extra)
+        cmd = ("apt-get", *APT_OFFLINE, "-y", "install", *debs, *extra)
+    with deb_cache(debs + extra) as env:
+        run(*cmd, env=env)
 
 
 @contextmanager

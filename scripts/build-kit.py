@@ -55,7 +55,7 @@ def prepare_k9s(dest, archive, download):
 
 
 def prepare_nfs(dest, args):
-    # Do not put this server package in the node installation manifest.
+    # Only the opt-in local NFS workflow installs this package.
     target = dest / NFS_DEB
     source = args.nfs_deb or next((p for p in args.debs.glob("nfs-kernel-server*.deb")
                                    if p.is_file() and digest(p) == NFS_SHA), None)
@@ -64,6 +64,19 @@ def prepare_nfs(dest, args):
         shutil.copyfile(source, target)
     fetch(args.mirror.rstrip("/") + "/pool/main/n/nfs-utils/" + NFS_DEB,
           target, NFS_SHA, args.download)
+
+
+def prepare_jammy(kit, args):
+    """Keep supplemental packages out of the base Master and Worker profiles."""
+    dest = kit / linux_packages.SUPPORT
+    dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+    by_hash = {digest(p): p for p in args.debs.glob("*.deb") if p.is_file()}
+    for path, sha in linux_packages.jammy_files().items():
+        target = dest / Path(path).name
+        if not target.exists() and sha in by_hash:
+            shutil.copyfile(by_hash[sha], target)
+        fetch(args.mirror.rstrip("/") + "/" + path, target, sha, args.download)
+        linux_packages.verify_package(target, sha)
 
 
 def prepare_packages(dest, args):
@@ -139,17 +152,23 @@ def compressed(path, root, names):
     sidecar(path)
 
 
+def export_linux(kit, dest, pins):
+    packages = kit.parent / linux_packages.DIRECTORY
+    linux_packages.export(kit, packages, pins)
+    compressed(dest / linux_packages.ARCHIVE, packages, [*linux_packages.layout(pins), "SHA256SUMS"])
+
+
 def export_media(kit, dest, components_only=False):
     """Keep upstream assets byte-identical. Compress components and Linux dependencies separately."""
     dest.mkdir()
     pins = official.addons()
+    if (kit / linux_packages.SUPPORT).is_dir():
+        pins = linux_packages.extended(pins)
     for name, sha in pins.items():
         source = kit / name
         require(source.is_file() and source.resolve() == source and digest(source) == sha,
                 f"缺少或不匹配的交付文件 {name}，请按 addons.lock 补齐组件和 Ubuntu、Rocky 依赖")
-    packages = kit.parent / linux_packages.DIRECTORY
-    linux_packages.export(kit, packages, pins)
-    compressed(dest / linux_packages.ARCHIVE, packages, [*linux_packages.layout(pins), "SHA256SUMS"])
+    export_linux(kit, dest, pins)
     component = dest / official.COMPONENTS
     compressed(component, kit, official.component_pins())
     if components_only:
@@ -172,8 +191,13 @@ def export_media(kit, dest, components_only=False):
 
 
 def build(args):
-    require(not ((args.overlay or args.addons_from) and args.sealos_archive),
+    require(not ((args.overlay or args.addons_from or args.linux_from) and args.sealos_archive),
             "增量包和组件包不包含基础 CLI，请单独交付 Sealos 官方安装包")
+    # A plain legacy extraction remains reproducible regardless of the contents
+    # of ./debs. Only an explicit cache or download opts it into the extra DEBs.
+    supplement = not args.addons_from or args.download or args.debs is not None
+    if args.debs is None:
+        args.debs = Path("debs")
     profile = singlefile.base_profile(args.sealos_archive, args.sealos_sha256)
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -186,6 +210,14 @@ def build(args):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         kit = Path(tmp) / "sealos-kit"
         kit.mkdir()
+        if args.linux_from:
+            official.stage_packages(Path(os.path.abspath(args.linux_from)), kit)
+            prepare_jammy(kit, args)
+            dest = Path(tmp) / "delivery"
+            dest.mkdir()
+            export_linux(kit, dest, linux_packages.extended(official.addons()))
+            os.replace(dest, output)
+            return
         if args.addons_from:
             official.extract_addons(Path(os.path.abspath(args.addons_from)), kit)
         else:
@@ -223,6 +255,8 @@ def build(args):
                             shutil.copyfileobj(src, dst)
         if not args.addons_from:
             singlefile.stage_base(base, profile, args.sealos_archive)
+        if supplement:
+            prepare_jammy(kit, args)
         dest = Path(tmp) / "delivery"
         export_media(kit, dest, components_only=bool(args.addons_from))
         os.replace(dest, output)
@@ -238,9 +272,10 @@ if __name__ == "__main__":
     source.add_argument("--base-dir", type=Path, help="已解包的 v1.0.0 根目录")
     source.add_argument("--overlay", action="store_true", help="仅打包脚本、文档和 K9s，无 Linux 系统包")
     source.add_argument("--addons-from", type=Path, help="从旧版完整包或组件包导出组件和 Linux 依赖两个独立 tar.gz")
+    source.add_argument("--linux-from", type=Path, help="从旧版 Linux 分包补齐 Ubuntu 本机 NFS 依赖，仅输出 Linux 分包")
     parser.add_argument("--k9s-archive", type=Path, help="本地 K9s Linux amd64 官方 tar.gz")
-    parser.add_argument("--nfs-deb", type=Path, help="固定版本的 Jammy amd64 NFS 验收工具")
-    parser.add_argument("--debs", type=Path, default=Path("debs"), help="六个 Jammy 包的缓存目录")
+    parser.add_argument("--nfs-deb", type=Path, help="固定版本的 Jammy amd64 NFS 服务端和验收工具 DEB")
+    parser.add_argument("--debs", type=Path, help="Jammy DEB 缓存目录，默认 debs。旧包提取时显式指定以补齐 NFS 依赖")
     parser.add_argument("--host-packages", type=Path, help="从已核验的 Ubuntu 主机依赖目录复用锁定文件")
     parser.add_argument("--rpms", type=Path, help="Rocky 9.0 锁定 RPM 缓存目录")
     parser.add_argument("--rocky-mirror", default="https://dl.rockylinux.org")
