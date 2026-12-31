@@ -11,7 +11,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 按场景选择一条命令，不用按列表依次运行。IP 请换成首台 Master 私网地址。
   只读环境检查      check          python3 k8s.py check --master-ip 192.168.7.10
   新机单 Master    install        python3 k8s.py install --master-ip 192.168.7.10 --offline-dir /opt/offline
-  Rocky 单机存储   install        加 --data-disk /dev/vdb --nfs-mount-path /data/nfs-data/k8s_data --nfs-server-ip 192.168.7.10 --check-only
+  单机常驻存储      install        Ubuntu 22.04 和 Rocky 9.0 均可加 --data-disk /dev/vdb --nfs-mount-path /data/nfs-data/k8s_data --nfs-server-ip 192.168.7.10 --check-only
   已有集群补存储   setup-nfs      python3 k8s.py setup-nfs --master-ip 192.168.7.10 --data-disk /dev/vdb --check-only
   本地 NFS 修复    setup-nfs      先预检，正式操作可补齐 RPC 挂载与辅助服务，加 --verify-rw 复验写入、重挂及归档
   空盘格式化需要按预检提示显式确认序列号。已有共享使用 --external-nfs，不操作磁盘。
@@ -38,7 +38,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 查看参数    python3 k8s.py <命令> --help
 """
 
-LIBRARIES = ('offline', 'linux_packages', 'official', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'nfs_disk', 'nfs_rpc', 'nfs_server', 'cluster', 'acceptance', 'removal', 'split_release', 'roundtrip', 'fresh', 'lifecycle')
+LIBRARIES = ('offline', 'linux_packages', 'official', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'nfs_disk', 'nfs_rpc', 'ubuntu_nfs', 'nfs_server', 'cluster', 'acceptance', 'removal', 'split_release', 'roundtrip', 'fresh', 'lifecycle')
 FILES = {
     'offline.py': r'''"""共享的离线节点操作。只在本机执行，由 cluster.py 协调。"""
 import argparse
@@ -86,7 +86,7 @@ MANIFEST = "8aff53f822c3bc35f972849300b99d2b436d4b3f72ee75c60b8c36ac47f04764"
 STATE = Path("/var/lib/sealos-k8s-setup")
 KEY = Path("/root/.ssh/id_sealos-install")
 SYSCTL = Path("/etc/sysctl.d/99-sealos-k8s-preflight.conf")
-# Extracted solely for the disposable Jammy NFS fixture, never installed by APT.
+# Also used for the opt-in permanent Jammy server. Never a generic node dependency.
 NFS_DEB = "nfs-kernel-server_2.6.1-1ubuntu1.2_amd64.deb"
 NFS_SHA = "45d38cb8e10bfa42aba149067a6ed31b1741e679a5903f3b3c164b1a93dfc35c"
 FORWARD = "net.ipv4.ip_forward = 1\n"
@@ -334,12 +334,14 @@ def host_check(ip, final=False):
         "--cni", "cilium", "--ingress-hostnetwork", *(["--check-nfs"] if final else []))
 
 
+APT_OFFLINE = ("-o", "Dir::Etc::sourcelist=/dev/null", "-o", "Dir::Etc::sourceparts=-",
+               "--no-download", "--no-remove", "--no-install-recommends")
+
+
 def deb_preview(debs):
     """Report APT's actual transaction, including transitive dependencies, without installing."""
     try:
-        preview = read("apt-get", "-o", "Dir::Etc::sourcelist=/dev/null", "-o",
-                       "Dir::Etc::sourceparts=-", "--no-download", "--no-remove",
-                       "--no-install-recommends", "-s", "install", *debs,
+        preview = read("apt-get", *APT_OFFLINE, "-s", "install", *debs,
                        env={**os.environ, "LC_ALL": "C"})
     except sp.CalledProcessError as exc:
         print(exc.stdout or "", flush=True)
@@ -347,6 +349,15 @@ def deb_preview(debs):
     print(preview, flush=True)
     pending = re.findall(r"^Inst ([a-z0-9.+:-]+) ", preview, re.M)
     print("离线依赖待处理 DEB", ", ".join(pending) or "无", flush=True)
+    return pending
+
+
+def client_libraries():
+    # The optional pool is not in the bootstrap files transferred to Workers.
+    if ENTRY and (KIT / "tools/ubuntu-nfs").is_dir():
+        import ubuntu_nfs
+        return ubuntu_nfs.libraries(KIT, ubuntu_nfs.installed(), client=True)
+    return []
 
 
 def preflight(ip, master=None, *, fresh=False, repair=False):
@@ -365,7 +376,7 @@ def preflight(ip, master=None, *, fresh=False, repair=False):
     run("bash", BASE / "install-host-packages-offline.sh", "--check", DEPS)
     debs = sorted((DEPS / "packages").glob("*.deb"))
     if debs:
-        deb_preview(debs)
+        deb_preview(debs + client_libraries())
     else:
         try:
             rpm_packages(test=True)
@@ -448,15 +459,10 @@ def rpm_packages(test):
         run(*cmd, "install", *new)
 
 
-def install_host_packages():
-    cmd = ("bash", BASE / "install-host-packages-offline.sh", "--install", DEPS)
-    debs = sorted((DEPS / "packages").glob("*.deb"))
-    if not debs:
-        rpm_packages(test=False)
-        return
+@contextmanager
+def deb_cache(debs):
     # Jammy's APT --no-download skips even the file transport. Supply the
     # verified archives in a private cache, using the version *with* its epoch.
-    verify_files(DEPS, host=True)
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="sealos-apt.") as tmp:
         cache = Path(tmp) / "archives"
         (cache / "partial").mkdir(parents=True)
@@ -469,7 +475,23 @@ def install_host_packages():
             shutil.copyfile(deb, dest)
         config = Path(tmp) / "apt.conf"
         config.write_text(f'Dir::Cache::archives "{cache}/";\n')
-        run(*cmd, env={**os.environ, "APT_CONFIG": str(config)})
+        yield {**os.environ, "APT_CONFIG": str(config), "DEBIAN_FRONTEND": "noninteractive",
+               "NEEDRESTART_MODE": "l"}
+
+
+def install_host_packages():
+    cmd = ("bash", BASE / "install-host-packages-offline.sh", "--install", DEPS)
+    debs = sorted((DEPS / "packages").glob("*.deb"))
+    if not debs:
+        rpm_packages(test=False)
+        return
+    verify_files(DEPS, host=True)
+    extra = client_libraries()
+    if extra:
+        deb_preview(debs + extra)
+        cmd = ("apt-get", *APT_OFFLINE, "-y", "install", *debs, *extra)
+    with deb_cache(debs + extra) as env:
+        run(*cmd, env=env)
 
 
 @contextmanager
@@ -806,7 +828,7 @@ if __name__ == "__main__":
 from pathlib import Path
 import shutil
 
-from offline import NFS_DEB, digest, require
+from offline import NFS_DEB, digest, require, resource
 
 DIRECTORY = "linux-packages"
 ARCHIVE = "linux-packages-amd64.tar.gz"
@@ -815,11 +837,28 @@ PROFILES = {
     "rpm": ("host-profiles/rocky-9.0-x86_64/host-packages", "rocky\n9.0\nx86_64\n"),
 }
 NFS = "tools/" + NFS_DEB
+SUPPORT = "tools/ubuntu-nfs"
+JAMMY_LOCK = "ubuntu-22.04-nfs.lock"
 HELP = f"请提供 {ARCHIVE} 和同名 .sha256，或用 --packages-dir 指定完整的 linux-packages 目录"
 
 
+def jammy_files():
+    """Additional Jammy DEBs, outside the normal node/Worker installation profile."""
+    return {path: sha for sha, path in
+            (line.split("  ") for line in resource(JAMMY_LOCK).splitlines())}
+
+
+def extended(pins):
+    return {**pins, **{SUPPORT + "/" + Path(path).name: sha for path, sha in jammy_files().items()}}
+
+
 def layout(pins):
-    paths = {"deb/nfs-check/" + NFS_DEB: NFS}
+    # Older releases carry the same signed server DEB as a disposable fixture.
+    extra = [n for n in pins if n.startswith(SUPPORT + "/")]
+    folder = "deb/nfs-server/" if extra else "deb/nfs-check/"
+    paths = {folder + NFS_DEB: NFS}
+    for name in extra:
+        paths[folder + Path(name).name] = name
     for kind, (profile, _) in PROFILES.items():
         for name in pins:
             if name.startswith(profile + "/packages/"):
@@ -854,7 +893,8 @@ def inspect(folder, pins):
         name = path.relative_to(folder).as_posix()
         require(not path.is_symlink(), f"系统依赖中不允许链接 {name}，" + HELP)
         if path.is_dir():
-            require(name in ("deb", "deb/nfs-check", "rpm"), f"多余的系统包目录 {name}，" + HELP)
+            require(name in {str(Path(n).parent) for n in expected} | {"deb", "rpm"},
+                    f"多余的系统包目录 {name}，" + HELP)
             continue
         require(path.is_file() and name in expected, f"系统包放错目录或文件不在清单中 {name}，" + HELP)
         found.add(name)
@@ -1201,7 +1241,10 @@ def check_packages(source, explicit=None):
                 "Linux 依赖包 SHA256 不符，" + linux_packages.HELP)
     else:
         require(not explicit, "--packages-sha256 只用于 Linux 依赖压缩包")
-        linux_packages.inspect(source, addons())
+        pins = addons()
+        if (source / "deb/nfs-server").exists():
+            pins = linux_packages.extended(pins)
+        linux_packages.inspect(source, pins)
 
 
 def unpack_pinned(source, folder, prefix, pins, limit):
@@ -1225,9 +1268,26 @@ def stage_packages(source, kit, explicit=None):
     pins = addons()
     if not source.name.endswith(".tar.gz"):
         require(not explicit, "--packages-sha256 只用于 Linux 依赖压缩包")
+        if (source / "deb/nfs-server").exists():
+            pins = linux_packages.extended(pins)
         linux_packages.stage(source, kit, pins)
         return
     check_packages(source, explicit)
+    # Select between two complete, independently pinned layouts. Do not trust
+    # hashes from the supplied manifest or admit arbitrary extra DEBs.
+    extra = linux_packages.extended(pins)
+    with tarfile.open(source, "r|gz") as archive:
+        left = 128 * 1024**2
+        count = len(linux_packages.layout(extra)) + 1
+        for index, member in enumerate(archive):
+            require(index < count and member.isfile() and not member.issparse() and 0 < member.size <= left,
+                    "系统依赖归档多余或异常条目")
+            left -= member.size
+            if member.name == linux_packages.DIRECTORY + "/SHA256SUMS":
+                expected = linux_packages.checksums(extra).encode("ascii")
+                if member.size == len(expected) and archive.extractfile(member).read() == expected:
+                    pins = extra
+                break
     files = {path: pins[n] for path, n in linux_packages.layout(pins).items()}
     files["SHA256SUMS"] = hashlib.sha256(linux_packages.checksums(pins).encode("ascii")).hexdigest()
     with tempfile.TemporaryDirectory(dir=kit.parent) as tmp:
@@ -2993,14 +3053,15 @@ def inspect_device(path):
     return dev, Disk(path, dev["maj:min"], serial, int(dev["size"]), dev["uuid"] or "")
 
 
-def check_blank(disk):
+def check_blank(disk, *, defer_fuser=False):
     # A failed probe is not evidence of an empty disk. No wipe or force flags.
     sigs = read("wipefs", "--no-act", "--noheadings", "--output", "TYPE", disk.path)
     probe = sp.run(["blkid", "-p", disk.path], capture_output=True, timeout=30)
     require(not sigs and probe.returncode == 2 and not probe.stdout and not probe.stderr,
             "磁盘含签名或无法确认空盘，拒绝格式化")
-    busy = sp.run(["fuser", "-s", disk.path], capture_output=True, timeout=30)
-    require(busy.returncode == 1 and not busy.stderr, "数据盘正在被进程使用或无法确认占用状态")
+    if not defer_fuser:
+        busy = sp.run(["fuser", "-s", disk.path], capture_output=True, timeout=30)
+        require(busy.returncode == 1 and not busy.stderr, "数据盘正在被进程使用或无法确认占用状态")
     fd = os.open(disk.path, os.O_RDONLY | os.O_EXCL | os.O_NOFOLLOW)
     try:
         number = os.fstat(fd).st_rdev
@@ -3039,7 +3100,7 @@ def check_fstab(text, disk, target):
     return matched
 
 
-def inspect(options, *, preview=False):
+def inspect(options, *, preview=False, defer_tools=False):
     target = options.path
     trusted(target.parent)
     require(not target.parent.exists() or (target.parent.is_dir() and
@@ -3068,9 +3129,18 @@ def inspect(options, *, preview=False):
                 "已有文件系统或挂载。只复用按 UUID 持久挂在指定路径的 XFS，绝不重新格式化")
         return disk, fstab
     require(not target.exists() or not any(target.iterdir()), "目标目录非空，禁止覆盖")
-    require(shutil.which("mkfs.xfs") and shutil.which("fuser"), "请先安装系统 xfsprogs 和 psmisc")
-    check_blank(disk)
-    run("mkfs.xfs", "-N", "-L", "k8s_nfs", disk.path, stdout=sp.DEVNULL)
+    # Only Jammy's early media check can defer missing binaries. mount() always
+    # repeats the complete inspection, including fuser and mkfs -N, before mkfs.
+    fuser, mkfs = shutil.which("fuser"), shutil.which("mkfs.xfs")
+    require(defer_tools or (mkfs and fuser), "请先安装系统 xfsprogs 和 psmisc")
+    if fuser:
+        check_blank(disk)
+    else:
+        check_blank(disk, defer_fuser=True)
+    if mkfs:
+        run("mkfs.xfs", "-N", "-L", "k8s_nfs", disk.path, stdout=sp.DEVNULL)
+    if not (mkfs and fuser):
+        print("缺少磁盘工具，先核对 Ubuntu 离线依赖，安装工具后必须重做完整磁盘检查", flush=True)
     print("无签名，抽样为空。确认数据可清除后才传 --format-empty-disk", disk.serial, flush=True)
     require(preview or options.confirm == disk.serial, "新盘需 --format-empty-disk 并填写预检显示的序列号")
     return disk, fstab
@@ -3110,7 +3180,7 @@ def mount(options, expected):
     target.chmod(0o711)
     return uuid
 ''',
-    'nfs_rpc.py': r'''"""Rocky 9 NFSv4 helper units. Only used for this installer's local server."""
+    'nfs_rpc.py': r'''"""NFSv4 helper units. Only used for this installer's local server."""
 import os
 from pathlib import Path
 import stat
@@ -3120,8 +3190,18 @@ import time
 import nfs_disk as disk
 from offline import read, require, run
 
-PIPE = Path("/var/lib/nfs/rpc_pipefs")
-MOUNT = "var-lib-nfs-rpc_pipefs.mount"
+
+def pipe_location(release):
+    # Jammy's /etc/nfs.conf specifies /run/rpc_pipefs. Its systemd generator
+    # overrides the static vendor target, which still names the Rocky path.
+    values = dict(line.split("=", 1) for line in release.splitlines() if "=" in line)
+    if (values.get("ID", "").strip('"'), values.get("VERSION_ID", "").strip('"')) == ("ubuntu", "22.04"):
+        return Path("/run/rpc_pipefs"), "run-rpc_pipefs.mount"
+    return Path("/var/lib/nfs/rpc_pipefs"), "var-lib-nfs-rpc_pipefs.mount"
+
+
+OS_RELEASE = Path("/etc/os-release")
+PIPE, MOUNT = pipe_location(OS_RELEASE.read_text() if OS_RELEASE.is_file() else "")
 TARGET = "rpc_pipefs.target"
 TRACKER = "nfsdcld.service"
 IDMAP = "nfs-idmapd.service"
@@ -3133,7 +3213,7 @@ PROC = Path("/proc")
 
 
 def mounted():
-    """A target may remain active after an RPM reinstall and manual unmount."""
+    """A target may remain active after a reinstall and manual unmount."""
     disk.trusted(PIPE)
     mounts = [row for row in MOUNTINFO.read_text().splitlines() if row.split()[4] == str(PIPE)]
     require(len(mounts) <= 1, f"{PIPE} 有重叠挂载，拒绝操作")
@@ -3157,7 +3237,7 @@ def states():
     for name in UNITS:
         p = units.get(name, {})
         require(p.get("LoadState") == "loaded" and p.get("ActiveState") in ("active", "inactive", "failed"),
-                f"{name} 缺失、被屏蔽或状态不稳定，请检查 nfs-utils 和 systemctl status {name}")
+                f"{name} 缺失、被屏蔽或状态不稳定，请检查 NFS 服务包和 systemctl status {name}")
     mount = units[MOUNT]
     require((mount.get("Where"), mount.get("What"), mount.get("Type")) ==
             (str(PIPE), "sunrpc", "rpc_pipefs"), f"{MOUNT} 配置不匹配，拒绝操作")
@@ -3253,7 +3333,7 @@ def verify(server):
         run("rpcinfo", "-n", "2049", "-t", server, "100003", "4", stdout=sp.DEVNULL, timeout=10)
     except (OSError, sp.SubprocessError) as exc:
         raise RuntimeError(f"{server}:2049 NFSv4 RPC 探测失败，请检查 rpcinfo 和 nfs-server") from exc
-    print("NFSv4 RPC 2049、rpc_pipefs 挂载、nfsd/cld 管道和辅助服务通过", TRACKER, IDMAP, flush=True)
+    print("NFSv4 RPC 2049、rpc_pipefs 挂载、nfsd/cld 管道和辅助服务通过", PIPE, TRACKER, IDMAP, flush=True)
 
 
 def finish(server):
@@ -3264,6 +3344,145 @@ def finish(server):
     # On Rocky the tracker may fork successfully then exit on a missing pipe.
     time.sleep(1)
     verify(server)
+''',
+    'ubuntu_nfs.py': r'''"""Install a pinned Jammy NFS server only on an explicitly selected local Master."""
+from contextlib import contextmanager, nullcontext
+import os
+from pathlib import Path
+import shutil
+import tempfile
+
+import linux_packages as packages
+import nfs_disk as disk
+import offline as host
+import official
+from offline import read, require, run
+
+# Only these missing client dependencies can enter the normal node workflow.
+CLIENT = frozenset(("libdevmapper1.02.1", "libevent-core-2.1-7", "libkeyutils1", "libldap-2.5-0",
+                    "libmnl0", "libnetfilter-conntrack3", "libnfnetlink0", "libtirpc-common",
+                    "libtirpc3", "libwrap0", "ucf"))
+SERVER = "nfs-kernel-server"
+POLICY = Path("/usr/sbin/policy-rc.d")
+# Both invoke-rc.d and deb-systemd-invoke are called by the server postinst.
+# Block just those starts until the guarded disk/export and v4-only config exist.
+POLICY_TEXT = """#!/bin/sh
+for name in "$@"; do
+    case "${name%.service}" in
+        nfs-server|nfs-kernel-server|nfs-blkmap|nfsdcld|nfs-mountd|nfs-idmapd) exit 101 ;;
+    esac
+done
+exit 0
+"""
+
+
+def installed():
+    require(read("dpkg", "--print-architecture") == "amd64", "本机 NFS 需要 Ubuntu 22.04 amd64")
+    rows = read("dpkg-query", "-W", "-f=${Package} ${Architecture} ${db:Status-Abbrev} ${Version}\\n")
+    result = {}
+    for line in rows.splitlines():
+        fields = line.split()
+        if len(fields) == 4 and fields[1] in ("amd64", "all") and fields[2] in ("ii", "hi"):
+            result[fields[0]] = fields[3]
+    return result
+
+
+def package(kit, name, sha):
+    path = kit / name
+    require(path.is_file() and path.resolve() == path, f"缺少可信的 Ubuntu 离线依赖 {name}")
+    packages.verify_package(path, sha)
+    fields = read("dpkg-deb", "--show", "--showformat=${Package} ${Version} ${Architecture}", path).split()
+    require(len(fields) == 3 and fields[2] in ("amd64", "all") and
+            path.name == f"{fields[0]}_{fields[1].split(':')[-1]}_{fields[2]}.deb",
+            f"DEB 包名、版本或架构不匹配 {path.name}")
+    return path
+
+
+def libraries(kit, have, *, client):
+    if not (kit / packages.SUPPORT).is_dir():
+        return []
+    selected = []
+    for name, sha in packages.extended({}).items():
+        key = Path(name).name.split("_")[0]
+        if (key in CLIENT) == client and key not in have:
+            selected.append(package(kit, name, sha))
+    return selected
+
+
+@contextmanager
+def block_autostart():
+    """Never replace a site policy, even across a concurrent change."""
+    disk.trusted(POLICY.parent)
+    with tempfile.TemporaryDirectory(prefix=".sealos-nfs-", dir=POLICY.parent) as temp:
+        script = Path(temp) / "policy"
+        script.write_text(POLICY_TEXT)
+        script.chmod(0o755)
+        os.link(script, POLICY)  # atomic no-replace, fully written before activation
+        try:
+            yield
+        finally:
+            require(os.path.samestat(script.stat(), POLICY.lstat()) and script.read_text() == POLICY_TEXT,
+                    f"临时策略在安装期间发生变化，请检查 {POLICY}")
+            POLICY.unlink()
+
+
+@contextmanager
+def source(kit):
+    """The single-file setup command can also consume adjacent Linux media."""
+    if (kit / packages.NFS).is_file():
+        yield kit
+        return
+    archive = kit / packages.ARCHIVE
+    require(archive.is_file(), f"请将 {packages.ARCHIVE} 和同名 .sha256 放在 k8s.py 旁，或使用正式的 sealos-kit")
+    with tempfile.TemporaryDirectory(prefix="sealos-nfs-") as tmp:
+        folder = Path(tmp).resolve()
+        official.stage_packages(archive, folder)
+        yield folder
+
+
+def plan(kit, have, *, fresh):
+    debs = []
+    if fresh:
+        for name, sha in official.addons().items():
+            if name.startswith("host-packages/packages/") and name.endswith(".deb"):
+                debs.append(package(kit, name, sha))
+    debs += libraries(kit, have, client=True) + libraries(kit, have, client=False)
+    if SERVER not in have:
+        require(not os.path.lexists(POLICY), f"已有 {POLICY}，请由管理员按现有策略预装 nfs-kernel-server")
+        debs.append(package(kit, packages.NFS, host.NFS_SHA))
+    names = {p.name.split("_")[0] for p in debs}
+    for tool, pkg in (("fuser", "psmisc"), ("mkfs.xfs", "xfsprogs")):
+        require(shutil.which(tool) or pkg in names,
+                f"缺少 {tool}，请换用补齐 {pkg} 的 Ubuntu NFS 离线依赖分包")
+    if debs:
+        pending = host.deb_preview(debs)
+        require(all(n.split(":")[0] in names and n.split(":")[0] not in have for n in pending),
+                "Ubuntu 本机 NFS 离线事务包含清单外软件或替换已装版本，拒绝继续")
+    return debs
+
+
+def provision(kit, *, preview, fresh=False):
+    require(not fresh or preview, "首装依赖阶段仅模拟 Ubuntu NFS 安装")
+    have = installed()
+    if SERVER in have and not fresh and shutil.which("fuser") and shutil.which("mkfs.xfs"):
+        return False
+    with source(kit) as folder:
+        debs = plan(folder, have, fresh=fresh)
+        names = [d.name.split("_")[0] for d in debs]
+        print("Ubuntu 本机 NFS 离线依赖", " ".join(names) or "已齐备", flush=True)
+        if preview or not debs:
+            return bool(debs)
+        guard = block_autostart() if SERVER in names else nullcontext()
+        with host.deb_cache(debs) as env, guard:
+            run("apt-get", *host.APT_OFFLINE, "-y", "install", *debs, env=env, timeout=300)
+        now = installed()
+        require(all(n in now for n in names), "Ubuntu NFS 离线安装未完成，请检查 dpkg --audit")
+        run("systemctl", "daemon-reload")
+        if SERVER in names:
+            require(read("systemctl", "show", "-p", "ActiveState", "--value", "nfs-server") == "inactive"
+                    and not read("ss", "-Hlnut", "( sport = :2049 )"), "NFS 软件包安装后意外提前启动")
+            print("Ubuntu nfs-kernel-server 已离线安装，配置前未启动或占用 2049", flush=True)
+        return True
 ''',
     'nfs_server.py': r'''"""Optional permanent NFSv4 server and default NFS CSI class. No network package downloads."""
 from contextlib import nullcontext
@@ -3282,6 +3501,7 @@ import nfs_disk as disk
 import nfs_rpc as rpc
 import offline as host
 import storage_check
+import ubuntu_nfs
 from offline import read, require, run
 
 DEFAULT = "storageclass.kubernetes.io/is-default-class"
@@ -3454,27 +3674,40 @@ def verify_managed():
     rpc.verify(server)
 
 
+def local_system():
+    system = read("sh", "-ec", '. /etc/os-release; printf "%s %s" "$ID" "$VERSION_ID"')
+    require(system in ("ubuntu 22.04", "rocky 9.0"),
+            "本地自动部署 NFS Server 需要 Ubuntu 22.04 或 Rocky Linux 9.0，已有共享可用 --external-nfs")
+    return system
+
+
 def preflight(o, *, preview, fresh=False):
     if not o.device:
         with socket.create_connection((o.server, 2049), timeout=5):
             print("外部 NFS TCP 2049 可达，未挂载或修改远端共享", flush=True)
         return None
-    require(read("sh", "-ec", '. /etc/os-release; printf "%s %s" "$ID" "$VERSION_ID"') == "rocky 9.0",
-            "本地自动部署 NFS Server 需要 Rocky Linux 9.0，已有共享可用 --external-nfs")
+    jammy = local_system() == "ubuntu 22.04"
     addresses = read("ip", "-4", "-o", "addr", "show", "scope", "global")
     require(re.search(r"\binet " + re.escape(o.server) + "/", addresses),
             "NFS 服务地址不在本机网卡，远端现有共享请用 --external-nfs")
     tools = "systemd-escape lsblk blkid wipefs findmnt mount udevadm modprobe systemctl ss"
+    if jammy:
+        tools += " dpkg dpkg-query dpkg-deb apt-get"
     if not fresh:
         tools += " rpc.nfsd rpc.mountd exportfs nfsconf rpcinfo"
     for cmd in tools.split():
-        require(shutil.which(cmd), f"缺少 {cmd}，请核对系统工具、nfs-utils、xfsprogs")
+        require(shutil.which(cmd), f"缺少 {cmd}，请核对系统工具、NFS 服务包和 xfsprogs")
     run("modprobe", "-n", "nfsd")
+    if jammy:
+        run("modprobe", "-n", "xfs")
     run("findmnt", "--verify")
-    device, _ = disk.inspect(o, preview=preview)
+    device, _ = disk.inspect(o, preview=preview, defer_tools=jammy and fresh)
     active = check_config(o, device.uuid)
     if not fresh:
-        # A bare machine may not have the offline nfs-utils RPM yet.
+        # A bare machine may not have the offline NFS packages yet.
+        if jammy:
+            require(read("nfsconf", "--get", "general", "pipefs-directory") == str(rpc.PIPE),
+                    "Ubuntu RPC 挂载路径与系统配置不一致，拒绝覆盖")
         rpc.plan(active)
         if o.restart_if_idle:
             require(active and device.uuid, "--restart-nfs-if-idle 需要已挂载的本地数据盘和运行中的托管服务")
@@ -3521,7 +3754,7 @@ def configure_server(o, device, uid):
     # Rocky 9.0's nfs-utils also parses rdma=n as a port name. Disable only
     # the shipped setting in [nfsd], keeping all other sections and a backup.
     before = disk.contents(CONF)
-    if before:
+    if before and local_system() == "rocky 9.0":
         updated = re.sub(r"(?m)^(\[nfsd\]\n(?:[^\[\n][^\n]*\n|\n)*?)rdma=y$", r"\1#rdma=y", before)
         disk.write_config(CONF, before, updated)
     for path, expected in config(o, uuid).items():
@@ -3555,11 +3788,21 @@ def setup(o, *, preview=False, verify_rw=False, expected=None, cluster_uid=None,
                 "请先检查节点、NFS CSI 驱动与各组件状态")
         existing = class_exists(o)
         require(not o.restart_if_idle or existing, "--restart-nfs-if-idle 需要已有的匹配存储类")
-        device = preflight(o, preview=preview)
+        jammy = bool(o.device) and local_system() == "ubuntu 22.04"
+        device = preflight(o, preview=preview, fresh=jammy)
         require(expected is None or device == expected, "数据盘与安装前检查不一致")
+        if jammy:
+            if o.restart_if_idle:
+                require(device.uuid and check_config(o, device.uuid), "只允许重启已有的托管 NFS 服务")
+            kit = base.parent if base else host.KIT
+            pending = ubuntu_nfs.provision(kit, preview=preview)
+            if not (preview and pending):
+                require(preflight(o, preview=preview) == device, "离线安装后数据盘身份变化")
         details = {"NFS 共享": f"{o.server}:{o.path}", "默认存储类": o.name}
         if device:
             details["NFS 数据盘"] = f"{device.path}，{device.size} 字节"
+            if jammy:
+                details["Ubuntu NFS 依赖"] = "已验证本机 NFS Server 和磁盘工具" if not preview else "离线计划已核对"
         print(json.dumps(storage_class(o), ensure_ascii=False, indent=2), flush=True)
         if o.restart_if_idle and rpc.missing_pipe():
             check_idle(o, device, uid)
@@ -5924,6 +6167,7 @@ import access
 import cluster as c
 import linux_packages
 import nfs_server
+import ubuntu_nfs
 import offline as host
 import official
 import profiles
@@ -6060,10 +6304,12 @@ class Installer(rt.Workflow):
             result = {"单文件 SHA256": self.files["k8s.py"],
                       "配套组件": f"内置清单 {len(official.addons())} 个文件 SHA256 均通过"}
             if packages:
-                self.fixture_origin = "Linux 依赖目录，deb/nfs-check"
-                paths = linux_packages.layout(official.addons())
+                upgraded = (self.kit / linux_packages.SUPPORT).is_dir()
+                self.fixture_origin = "Linux 依赖目录，" + ("deb/nfs-server" if upgraded else "deb/nfs-check")
+                pins = official.addons()
+                paths = linux_packages.layout(linux_packages.extended(pins) if upgraded else pins)
                 result["配套组件"] = f"{len(official.component_pins())} 个独立组件文件 SHA256 均通过"
-                result["Linux 依赖"] = (f"DEB {sum(n.endswith('.deb') for n in paths)} 个（含 NFS 验收专用 1 个），"
+                result["Linux 依赖"] = (f"DEB {sum(n.endswith('.deb') for n in paths)} 个（含独立 NFS 服务包），"
                                       f"RPM {sum(n.endswith('.rpm') for n in paths)} 个，格式和 SHA256 均通过")
         else:
             result = super().integrity()
@@ -6550,6 +6796,10 @@ class SingleMaster(Installer):
         if preview:
             method = "Rocky 9 临时 RPM 库"
         result = {"系统依赖": method + " 离线事务模拟通过，已核对 K9s 及 Sealos CLI"}
+        if not rocky and self.a.storage and self.a.storage.device:
+            with (self.root / "ubuntu-nfs-check.log").open("x") as log, redirect_stdout(log):
+                ubuntu_nfs.provision(self.kit, preview=True, fresh=True)
+            result["Ubuntu 本机 NFS"] = "本地 DEB、存储工具及 NFS 服务 APT 事务模拟通过"
         if preview:
             result["Rocky 公钥"] = "系统缺少 350d275d。仅临时验签，正式安装时复核后再导入"
             print(result["Rocky 公钥"], flush=True)
@@ -8112,6 +8362,26 @@ ba2329ebfcf9644a6c8ddb662c13faedd76842312faa40653695baf0eb59cd11  sealos-k8s-off
 7742b961629bdb16097199d1063a728adf05248a151879480909d3dfb0a958fd  sealos-k8s-offline/offline-bundle/values/ingress-nginx-values.yaml
 5a85507b091a02d5891c90c2265d94f3ceb87b37bd9104f463fb919e7d71c53d  tools/k9s_Linux_amd64.tar.gz
 45d38cb8e10bfa42aba149067a6ed31b1741e679a5903f3b3c164b1a93dfc35c  tools/nfs-kernel-server_2.6.1-1ubuntu1.2_amd64.deb
+''',
+    'ubuntu-22.04-nfs.lock': r'''09367acdf59f28ffb71ba7bc36c516cff03b2765930cf9be7bb7ea7273e4c312  pool/main/libb/libbsd/libbsd0_0.11.5-1_amd64.deb
+711ff30d90c2a00244eb2fc3d25fc2886b217184dcc8dae44130f44316fe3462  pool/main/l/lvm2/libdevmapper1.02.1_1.02.175-2.1ubuntu5_amd64.deb
+fb8783bdf0a59aaabf4e9b29192170f6cc17aa2eb94bc672c15add37ff39525b  pool/main/libe/libedit/libedit2_3.1-20210910-1build1_amd64.deb
+41385ae4cfd7d68b9f67d4cf8065afe6bdbf935f0571e783551e52459bfdebed  pool/main/libe/libevent/libevent-core-2.1-7_2.1.12-stable-1ubuntu0.3_amd64.deb
+32669b090f1451b81f79b41995889f9c8e4594debacb081e2f08d6b0d01357c0  pool/main/i/icu/libicu70_70.1-2ubuntu1.2_amd64.deb
+a5ed7567c711468256c66d5b8927ecb54761093a681aad1ce9c14f93ccafe034  pool/main/libi/libinih/libinih1_53-1ubuntu3_amd64.deb
+940daf78ee0229549b4eabc92ffd79dd038ed96a44e2e912305a23540cf22a0a  pool/main/k/keyutils/libkeyutils1_1.6.1-2ubuntu3_amd64.deb
+a3ee4ac116a2c50c9ddfe9de91c0781a50704244771474334340cdce02f5cd4f  pool/main/o/openldap/libldap-2.5-0_2.5.20+dfsg-0ubuntu0.22.04.1_amd64.deb
+bcdad5e400aeb660f0337a1c5c1a77e3effa91d0803e64ce2d000e9006f67cdb  pool/main/libm/libmd/libmd0_1.0.4-1build1_amd64.deb
+e0ed2e88526830896a9efcef75a3d019b40cdac5a56d6605c426296979708f4a  pool/main/libm/libmnl/libmnl0_1.0.4-3build2_amd64.deb
+49a31bd83385cfcb630194b9bcf119af681f08a65c86a437423e344e6b4bc806  pool/main/libn/libnetfilter-conntrack/libnetfilter-conntrack3_1.0.9-1_amd64.deb
+9c7b2e9fa8f60bd1d0a85d5082cdec10ec1aa7be3ad8c0e4265c28cc8e72ec9a  pool/main/libn/libnfnetlink/libnfnetlink0_1.0.1-3build3_amd64.deb
+2e44f559709fd9e372e9f3b9104725afef319af172d52c1c2c5e3ed5dc9e3dc9  pool/main/s/sqlite3/libsqlite3-0_3.37.2-2ubuntu0.13_amd64.deb
+cd7b220447999402e87d75f7cedcfad159a2e5d4236927a414d77f2932219bee  pool/main/libt/libtirpc/libtirpc-common_1.3.2-2ubuntu0.1_all.deb
+f2f07d1ab8ae8a8a6e893975df0bca8683caec516e7a30e8dadbb87d33aa52c4  pool/main/libt/libtirpc/libtirpc3_1.3.2-2ubuntu0.1_amd64.deb
+27eb87c90108a2e53f86efe78f00fcb701248a1b8609c26e52a9c431a41fa006  pool/main/t/tcp-wrappers/libwrap0_7.6.q-31build2_amd64.deb
+1a80865692d657a3244b69907baa3a59051848ccd373121f183de466689a2b81  pool/main/p/psmisc/psmisc_23.4-2build3_amd64.deb
+a3fad168a58304fa4c9838158440660419a584855e2b2b881f980287c31a4819  pool/main/u/ucf/ucf_3.0043_all.deb
+891cacc1c0d4a45304a79be7a803a8a5f4df350e77ae1d16be33ad4f14604d16  pool/main/x/xfsprogs/xfsprogs_5.13.0-1ubuntu2.2_amd64.deb
 ''',
     'check-single-node-host.sh': r'''#!/usr/bin/env bash
 # Explicit Sealos/Kubernetes check, install, add-on and guarded reset modes.

@@ -15,6 +15,7 @@ import nfs_disk as disk
 import nfs_rpc as rpc
 import offline as host
 import storage_check
+import ubuntu_nfs
 from offline import read, require, run
 
 DEFAULT = "storageclass.kubernetes.io/is-default-class"
@@ -187,27 +188,40 @@ def verify_managed():
     rpc.verify(server)
 
 
+def local_system():
+    system = read("sh", "-ec", '. /etc/os-release; printf "%s %s" "$ID" "$VERSION_ID"')
+    require(system in ("ubuntu 22.04", "rocky 9.0"),
+            "本地自动部署 NFS Server 需要 Ubuntu 22.04 或 Rocky Linux 9.0，已有共享可用 --external-nfs")
+    return system
+
+
 def preflight(o, *, preview, fresh=False):
     if not o.device:
         with socket.create_connection((o.server, 2049), timeout=5):
             print("外部 NFS TCP 2049 可达，未挂载或修改远端共享", flush=True)
         return None
-    require(read("sh", "-ec", '. /etc/os-release; printf "%s %s" "$ID" "$VERSION_ID"') == "rocky 9.0",
-            "本地自动部署 NFS Server 需要 Rocky Linux 9.0，已有共享可用 --external-nfs")
+    jammy = local_system() == "ubuntu 22.04"
     addresses = read("ip", "-4", "-o", "addr", "show", "scope", "global")
     require(re.search(r"\binet " + re.escape(o.server) + "/", addresses),
             "NFS 服务地址不在本机网卡，远端现有共享请用 --external-nfs")
     tools = "systemd-escape lsblk blkid wipefs findmnt mount udevadm modprobe systemctl ss"
+    if jammy:
+        tools += " dpkg dpkg-query dpkg-deb apt-get"
     if not fresh:
         tools += " rpc.nfsd rpc.mountd exportfs nfsconf rpcinfo"
     for cmd in tools.split():
-        require(shutil.which(cmd), f"缺少 {cmd}，请核对系统工具、nfs-utils、xfsprogs")
+        require(shutil.which(cmd), f"缺少 {cmd}，请核对系统工具、NFS 服务包和 xfsprogs")
     run("modprobe", "-n", "nfsd")
+    if jammy:
+        run("modprobe", "-n", "xfs")
     run("findmnt", "--verify")
-    device, _ = disk.inspect(o, preview=preview)
+    device, _ = disk.inspect(o, preview=preview, defer_tools=jammy and fresh)
     active = check_config(o, device.uuid)
     if not fresh:
-        # A bare machine may not have the offline nfs-utils RPM yet.
+        # A bare machine may not have the offline NFS packages yet.
+        if jammy:
+            require(read("nfsconf", "--get", "general", "pipefs-directory") == str(rpc.PIPE),
+                    "Ubuntu RPC 挂载路径与系统配置不一致，拒绝覆盖")
         rpc.plan(active)
         if o.restart_if_idle:
             require(active and device.uuid, "--restart-nfs-if-idle 需要已挂载的本地数据盘和运行中的托管服务")
@@ -254,7 +268,7 @@ def configure_server(o, device, uid):
     # Rocky 9.0's nfs-utils also parses rdma=n as a port name. Disable only
     # the shipped setting in [nfsd], keeping all other sections and a backup.
     before = disk.contents(CONF)
-    if before:
+    if before and local_system() == "rocky 9.0":
         updated = re.sub(r"(?m)^(\[nfsd\]\n(?:[^\[\n][^\n]*\n|\n)*?)rdma=y$", r"\1#rdma=y", before)
         disk.write_config(CONF, before, updated)
     for path, expected in config(o, uuid).items():
@@ -288,11 +302,21 @@ def setup(o, *, preview=False, verify_rw=False, expected=None, cluster_uid=None,
                 "请先检查节点、NFS CSI 驱动与各组件状态")
         existing = class_exists(o)
         require(not o.restart_if_idle or existing, "--restart-nfs-if-idle 需要已有的匹配存储类")
-        device = preflight(o, preview=preview)
+        jammy = bool(o.device) and local_system() == "ubuntu 22.04"
+        device = preflight(o, preview=preview, fresh=jammy)
         require(expected is None or device == expected, "数据盘与安装前检查不一致")
+        if jammy:
+            if o.restart_if_idle:
+                require(device.uuid and check_config(o, device.uuid), "只允许重启已有的托管 NFS 服务")
+            kit = base.parent if base else host.KIT
+            pending = ubuntu_nfs.provision(kit, preview=preview)
+            if not (preview and pending):
+                require(preflight(o, preview=preview) == device, "离线安装后数据盘身份变化")
         details = {"NFS 共享": f"{o.server}:{o.path}", "默认存储类": o.name}
         if device:
             details["NFS 数据盘"] = f"{device.path}，{device.size} 字节"
+            if jammy:
+                details["Ubuntu NFS 依赖"] = "已验证本机 NFS Server 和磁盘工具" if not preview else "离线计划已核对"
         print(json.dumps(storage_class(o), ensure_ascii=False, indent=2), flush=True)
         if o.restart_if_idle and rpc.missing_pipe():
             check_idle(o, device, uid)

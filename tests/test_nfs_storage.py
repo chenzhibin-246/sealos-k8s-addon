@@ -312,6 +312,18 @@ class DiskGuards(unittest.TestCase):
         self.assertTrue(all("-N" in a.args for a in self.run.call_args_list))
         self.assertFalse(self.target.exists())
 
+    def test_deferred_jammy_tools_do_not_bypass_disk_safety(self):
+        self.inspect_fixture()
+        with patch.object(disk.shutil, "which", return_value=None):
+            disk.inspect(self.o, preview=True, defer_tools=True)
+            self.sample.assert_called_once_with(BLANK, defer_fuser=True)
+            self.run.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "xfsprogs"):
+                disk.mount(self.o, BLANK)
+            self.run.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "序列号"):
+                disk.inspect(replace(self.o, confirm="other"), preview=True, defer_tools=True)
+
     def test_root_mount_swap_symlink_and_nonempty_directory_are_refused(self):
         self.inspect_fixture()
         self.rows["mountinfo"] = "1 0 253:16 / / rw - xfs /dev/vdb rw\n"
@@ -500,6 +512,7 @@ class PermanentStorage(unittest.TestCase):
     def test_new_server_writes_only_reviewed_files(self):
         conf = "[nfsd]\n# host=\n\n# vers3=y\nrdma=y\nrdma-port=20049\n[statd]\nrdma=y\n"
         with (
+            patch.object(nfs, "local_system", return_value="rocky 9.0"),
             patch.object(nfs, "check_config", return_value=False),
             patch.object(nfs.rpc, "prepare") as prepare,
             patch.object(nfs.rpc, "finish") as finish,
@@ -584,6 +597,7 @@ class PermanentStorage(unittest.TestCase):
 
     def setup_flow(self):
         nodes = {MASTER: dict(ready=True, role="master", name="controller")}
+        self.system = self.mock(patch.object(nfs, "local_system", return_value="rocky 9.0"))
         self.guard = self.mock(patch.object(cluster, "guard", return_value=("c1", nodes)))
         self.mock(patch.object(cluster, "components", return_value=True))
         self.mock(patch.object(host, "STATE", self.root))
@@ -656,11 +670,42 @@ class PermanentStorage(unittest.TestCase):
         self.rpc_check.assert_called_once_with(MASTER)
         self.assertIn("重挂", details["存储"])
 
+    def test_ubuntu_checks_disk_before_and_after_offline_packages(self):
+        self.setup_flow()
+        self.system.return_value = "ubuntu 22.04"
+        packages = self.mock(patch.object(nfs.ubuntu_nfs, "provision", return_value=True))
+        base = self.root / "sealos-k8s-offline"
+        nfs.setup(OPT, preview=True, base=base)
+        packages.assert_called_once_with(self.root, preview=True)
+        self.pre.assert_called_once_with(OPT, preview=True, fresh=True)
+        self.configure.assert_not_called()
+        self.pre.reset_mock()
+        self.pre.side_effect = [USED, BLANK]
+        with self.assertRaisesRegex(RuntimeError, "数据盘身份变化"):
+            nfs.setup(OPT, expected=USED, base=base)
+        self.assertEqual(self.pre.call_args_list, [call(OPT, preview=False, fresh=True), call(OPT, preview=False)])
+        packages.assert_called_with(self.root, preview=False)
+        self.configure.assert_not_called()
+
+    def test_ubuntu_failed_transaction_does_not_mount_or_create_storage(self):
+        self.setup_flow()
+        self.system.return_value = "ubuntu 22.04"
+        with patch.object(nfs.ubuntu_nfs, "provision", side_effect=RuntimeError("apt failed")) as packages:
+            with self.assertRaisesRegex(RuntimeError, "数据盘"):
+                nfs.setup(OPT, expected=BLANK)
+            packages.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "apt failed"):
+                nfs.setup(OPT)
+        self.configure.assert_not_called()
+        self.create.assert_not_called()
+        self.io.assert_not_called()
+
     def test_external_does_not_configure_server_or_probe_disk(self):
         self.setup_flow()
         self.pre.return_value = None
         self.exists.side_effect = [False, False, True]
         nfs.setup(self.foreign)
+        self.system.assert_not_called()
         self.configure.assert_not_called()
         self.rpc_check.assert_not_called()
         self.io.assert_not_called()

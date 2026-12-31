@@ -9,12 +9,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cluster as c
 import offline as h
 import singlefile
 
+ROOT = Path(__file__).resolve().parents[1]
 IP = "192.168.7.10"
 NODE = {"ip": IP, "machine": "1" * 32, "name": "master1", "role": "master", "ready": True}
 HOSTS = """
@@ -289,6 +289,9 @@ class Workflow(unittest.TestCase):
         self.tmp = Path(ctx.enter_context(tempfile.TemporaryDirectory()))
         self.events = []
         ctx.enter_context(patch.object(h, "reserve_bootstrap_ports"))
+        # Jammy has dpkg-query. A simulated install must not inspect the real
+        # host's /root/.ssh, installed packages or kernel settings.
+        self.baseline = ctx.enter_context(patch.object(c.reset, "baseline", return_value={"ip": IP}))
         key = self.tmp / "ssh"
         key.touch(mode=0o600)
         for name, val in {"STATE": self.tmp, "PENDING": self.tmp / "add.pending.json",
@@ -320,6 +323,8 @@ class Workflow(unittest.TestCase):
 
     def test_install_order(self):
         c.install(IP)
+        self.baseline.assert_called_once_with(IP)
+        self.assertEqual(json.loads((self.tmp / c.reset.ORIGIN.name).read_text()), {"ip": IP})
         self.assertEqual(self.events, ["host-check", "clean_host", "files_to_send", "k9s-preflight", "preflight", "prepare",
                          "self_ssh", "install-k8s", "install_helm", "k9s-install", "ensure_bootstrap",
                          "serving", "import_cilium", "install-addons", "verify"])
@@ -327,6 +332,7 @@ class Workflow(unittest.TestCase):
 
     def test_check_no_writes(self):
         c.install(IP, check=True)
+        self.baseline.assert_not_called()
         self.assertEqual(self.events, ["host-check", "clean_host", "files_to_send", "k9s-preflight", "preflight"])
 
     def test_missing_rocky_key_requires_pinned_profile_and_real_install_for_import(self):
