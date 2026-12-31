@@ -13,6 +13,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
   新机单 Master    install        python3 k8s.py install --master-ip 192.168.7.10 --offline-dir /opt/offline
   Rocky 单机存储   install        加 --data-disk /dev/vdb --nfs-mount-path /data/nfs-data/k8s_data --nfs-server-ip 192.168.7.10 --check-only
   已有集群补存储   setup-nfs      python3 k8s.py setup-nfs --master-ip 192.168.7.10 --data-disk /dev/vdb --check-only
+  本地 NFS 修复    setup-nfs      先预检，正式操作可补齐 RPC 挂载与辅助服务，加 --verify-rw 复验写入、重挂及归档
   空盘格式化需要按预检提示显式确认序列号。已有共享使用 --external-nfs，不操作磁盘。
   新机双节点首装    fresh          python3 k8s.py fresh --help  （与单机共用四个分包，均可加 --check-only 仅预检）
   分包离线首装      fresh          分别指定 --sealos-tar、--k8s-tar 和 --addons-tar，或用 --offline-dir 自动扫描
@@ -37,7 +38,7 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
 查看参数    python3 k8s.py <命令> --help
 """
 
-LIBRARIES = ('offline', 'linux_packages', 'official', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'nfs_disk', 'nfs_server', 'cluster', 'acceptance', 'removal', 'split_release', 'roundtrip', 'fresh', 'lifecycle')
+LIBRARIES = ('offline', 'linux_packages', 'official', 'rocky', 'host_probe', 'k9s_tool', 'profiles', 'access', 'rejoin', 'reset_network', 'reset', 'storage_check', 'nfs_disk', 'nfs_rpc', 'nfs_server', 'cluster', 'acceptance', 'removal', 'split_release', 'roundtrip', 'fresh', 'lifecycle')
 FILES = {
     'offline.py': r'''"""共享的离线节点操作。只在本机执行，由 cluster.py 协调。"""
 import argparse
@@ -2721,7 +2722,23 @@ import re
 import secrets
 import stat
 
-from offline import ipv4, read, require
+from offline import ipv4, read, require, wait_for
+
+
+def marker_digest(marker):
+    return hashlib.sha256((marker + "\n").encode()).hexdigest()
+
+
+def mounted_marker(output, source, readonly):
+    """Read the actual mount in the probe container, not just the requested Pod spec."""
+    mount, _, marker = output.partition("\n")
+    fields = mount.split()
+    mode = "ro" if readonly else "rw"
+    require(len(fields) >= 4 and fields[:3] == [source, "/proof", "nfs4"]
+            and {"vers=4.1", mode} <= set(fields[3].split(",")),
+            f"测试 Pod 的实际 NFSv4.1 挂载来源或 {mode} 权限异常")
+    print("测试 Pod 实际挂载 NFSv4.1", source, mode, flush=True)
+    return marker
 
 
 def check_marker(share, directory, marker, *, cleanup=False):
@@ -2743,6 +2760,8 @@ def check_marker(share, directory, marker, *, cleanup=False):
             os.rmdir(root / directory)
     finally:
         os.close(folder)
+    print("NFS 数据盘标记", directory, "SHA256", marker_digest(marker),
+          "已核对并清理" if cleanup else "已核对", flush=True)
 
 
 def test(master, nodes, server, share, image, config, *, permanent=None):
@@ -2768,6 +2787,9 @@ def test(master, nodes, server, share, image, config, *, permanent=None):
 
     def use(name, node, cmd):
         user = (10001 if name == "writer" else 10002) if permanent else 65534
+        readonly = bool(permanent and name != "writer")
+        if permanent:
+            cmd = "grep ' /proof ' /proc/mounts; " + cmd
         create({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": ns},
                 "spec": {"nodeSelector": {"kubernetes.io/hostname": node},
                          "tolerations": [{"key": "node-role.kubernetes.io/control-plane",
@@ -2777,8 +2799,10 @@ def test(master, nodes, server, share, image, config, *, permanent=None):
                          "securityContext": {"runAsNonRoot": True, "runAsUser": user, "runAsGroup": user},
                          "containers": [{"name": "check", "image": image, "imagePullPolicy": "Never",
                                          "command": ["sh", "-ec", cmd],
-                                         "volumeMounts": [{"name": "storage", "mountPath": "/proof"}]}],
-                         "volumes": [{"name": "storage", "persistentVolumeClaim": {"claimName": "proof"}}]}})
+                                         "volumeMounts": [{"name": "storage", "mountPath": "/proof",
+                                                           "readOnly": readonly}]}],
+                         "volumes": [{"name": "storage", "persistentVolumeClaim": {
+                             "claimName": "proof", "readOnly": readonly}}]}})
         try:
             # A one-shot pod completes the actual I/O. Do not delete a sleeping
             # PID 1 after kubectl exec: that can leave a misleading Error event.
@@ -2792,9 +2816,11 @@ def test(master, nodes, server, share, image, config, *, permanent=None):
                     and containers[0]["state"].get("terminated", {}).get("exitCode") == 0,
                     "NFS 读写任务未正常结束 " + name)
             output = local("logs", name, "-c", "check")
+            if permanent:
+                output = mounted_marker(output, f"{server}:{share}/{volume}", readonly)
             require(output == marker, "NFS 读写标记不符")
             print("NFS CSI", name, node, "随机标记一致 Succeeded exit=0 SHA256",
-                  hashlib.sha256(output.encode()).hexdigest(), flush=True)
+                  marker_digest(output), flush=True)
         finally:
             local("delete", "pod", name, "--ignore-not-found", "--timeout=100s")
 
@@ -2823,21 +2849,27 @@ def test(master, nodes, server, share, image, config, *, permanent=None):
                 uid = local("get", "pvc", "proof", "-o", "jsonpath={.metadata.uid}")
                 pv = json.loads(k("get", "pv", volume, "-o", "json"))["spec"]
                 attrs = pv["csi"]["volumeAttributes"]
-                require(volume == "pvc-" + uid and pv["claimRef"]["uid"] == uid
+                require(re.fullmatch(r"pvc-[0-9a-f-]{36}", volume) and volume == "pvc-" + uid
+                        and pv["claimRef"]["uid"] == uid
                         and pv["csi"]["driver"] == "nfs.csi.k8s.io" and attrs["server"] == server
                         and attrs["share"] == share and attrs["onDelete"] == "archive",
                         "默认测试卷身份、共享或归档策略异常")
             print("NFS CSI Bound", volume)
             use("writer", nodes[master]["name"], f"umask 022; echo {marker} >/proof/test; sync; cat /proof/test")
-            for index, node in enumerate(readers):
-                use(f"reader-{index}", node, "cat /proof/test")
             if permanent:
                 check_marker(share, volume, marker)
+                # A deleted writer Pod alone does not prove kubelet has unmounted its volume.
+                wait_for("本机写入卷卸载 " + volume,
+                         lambda: volume not in Path("/proc/self/mountinfo").read_text(), 90)
+                print("写入卷已卸载，开始只读重挂", volume, flush=True)
+            for index, node in enumerate(readers):
+                use(f"reader-{index}", node, "cat /proof/test")
         finally:
             local("delete", "pvc", "proof", "--ignore-not-found", "--timeout=120s")
         if k("get", "pv", volume, "--ignore-not-found", "-o", "name"):
             k("wait", "--for=delete", "pv/" + volume, "--timeout=120s")
         if permanent:
+            require(not os.path.lexists(Path(share) / volume), "回收后原测试卷目录仍存在")
             check_marker(share, "archived-" + volume, marker, cleanup=True)
             print("NFS CSI 默认存储类、数据盘落点和归档已核对，已回收本次测试目录", permanent)
     print("NFS CSI 动态供给、重新挂载和回收通过", ns)
@@ -3078,6 +3110,161 @@ def mount(options, expected):
     target.chmod(0o711)
     return uuid
 ''',
+    'nfs_rpc.py': r'''"""Rocky 9 NFSv4 helper units. Only used for this installer's local server."""
+import os
+from pathlib import Path
+import stat
+import subprocess as sp
+import time
+
+import nfs_disk as disk
+from offline import read, require, run
+
+PIPE = Path("/var/lib/nfs/rpc_pipefs")
+MOUNT = "var-lib-nfs-rpc_pipefs.mount"
+TARGET = "rpc_pipefs.target"
+TRACKER = "nfsdcld.service"
+IDMAP = "nfs-idmapd.service"
+UNITS = (MOUNT, TARGET, TRACKER, IDMAP)
+MOUNTINFO = Path("/proc/self/mountinfo")
+CLIENTS = Path("/proc/fs/nfsd/clients")
+CLD = PIPE / "nfsd/cld"
+PROC = Path("/proc")
+
+
+def mounted():
+    """A target may remain active after an RPM reinstall and manual unmount."""
+    disk.trusted(PIPE)
+    mounts = [row for row in MOUNTINFO.read_text().splitlines() if row.split()[4] == str(PIPE)]
+    require(len(mounts) <= 1, f"{PIPE} 有重叠挂载，拒绝操作")
+    if not mounts:
+        require(not PIPE.exists() or (PIPE.is_dir() and not any(PIPE.iterdir())),
+                f"{PIPE} 不是空目录，拒绝覆盖")
+        return False
+    row = mounts[0]
+    require(row.split()[3] == "/" and row.partition(" - ")[2].split()[0] == "rpc_pipefs",
+            f"{PIPE} 已被其他文件系统占用，拒绝操作")
+    return True
+
+
+def states():
+    fields = "Id,LoadState,ActiveState,SubState,Result,MainPID,Where,What,Type"
+    text = read("systemctl", "show", "--property=" + fields, *UNITS, timeout=15)
+    units = {}
+    for block in text.split("\n\n"):
+        props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        units[props.get("Id")] = props
+    for name in UNITS:
+        p = units.get(name, {})
+        require(p.get("LoadState") == "loaded" and p.get("ActiveState") in ("active", "inactive", "failed"),
+                f"{name} 缺失、被屏蔽或状态不稳定，请检查 nfs-utils 和 systemctl status {name}")
+    mount = units[MOUNT]
+    require((mount.get("Where"), mount.get("What"), mount.get("Type")) ==
+            (str(PIPE), "sunrpc", "rpc_pipefs"), f"{MOUNT} 配置不匹配，拒绝操作")
+    return units
+
+
+def pending(units=None):
+    if units is None:
+        units = states()
+    present = mounted()
+    todo = []
+    for name in UNITS:
+        p = units[name]
+        active = p["ActiveState"] == "active"
+        if name == MOUNT:
+            require(present == active and (not present or p.get("SubState") == "mounted"),
+                    f"{MOUNT} 与实际挂载不一致，请检查 findmnt -M {PIPE}")
+        if not active:
+            todo.append(name)
+        elif name in (TRACKER, IDMAP):
+            require(p.get("SubState") == "running" and p.get("Result") == "success"
+                    and int(p.get("MainPID", "0")) > 0, f"{name} 进程状态异常，请检查 systemctl status {name}")
+    return todo
+
+
+def missing_pipe():
+    """Only ENOENT warrants considering a restart. Never guess on access errors."""
+    try:
+        path = CLD.lstat()
+    except FileNotFoundError:
+        return True
+    require(stat.S_ISFIFO(path.st_mode), f"无效的 NFS 跟踪管道 {CLD}")
+    return False
+
+
+def plan(active):
+    units = states()
+    todo = pending(units)
+    if todo:
+        print("NFS 辅助依赖待启动（正式执行时按顺序处理）", *todo, flush=True)
+    if active and missing_pipe():
+        print("未发现 nfsd/cld。先恢复辅助服务，若仍缺失，须在维护窗口核对 --restart-nfs-if-idle", flush=True)
+    elif active and not todo:
+        check_tracker(units)
+        print("NFS 辅助依赖已就绪", *UNITS, flush=True)
+
+
+def prepare():
+    # Start the actual mount even if the target is already active. nfs-idmapd
+    # binds to nfs-server: never let it bring up an unconfigured server.
+    for name in pending():
+        if name == IDMAP:
+            continue
+        print("启动 NFS 依赖", name, flush=True)
+        run("systemctl", "start", name, timeout=60)
+        if name == MOUNT:
+            require(mounted(), f"{MOUNT} 启动后未发现 rpc_pipefs 挂载")
+
+
+def require_idle():
+    require(not any(CLIENTS.iterdir()), "仍有 NFSv4 客户端，拒绝重启")
+    require(not any(row.partition(" - ")[2].split()[0] in ("nfs", "nfs4")
+                    for row in MOUNTINFO.read_text().splitlines()), "本机仍有 NFS 挂载，拒绝重启")
+    require(not read("ss", "-Hnt", "state", "established", "( sport = :2049 )", timeout=10),
+            "仍有 NFS TCP 连接，拒绝重启")
+
+
+def check_tracker(units):
+    # NFSD chooses client tracking at startup. With UMH fallback, nfsdcld
+    # can be running without a kernel pipe even after rpc_pipefs is repaired.
+    require(not missing_pipe(), "缺少 nfsd/cld，内核未接入 nfsdcld。请评估维护窗口及 --restart-nfs-if-idle")
+    pipe = CLD.lstat()
+    pid = int(units[TRACKER]["MainPID"])
+    require(pid > 0, "nfsdcld 已退出")
+    for fd in (PROC / str(pid) / "fd").iterdir():
+        try:
+            if os.path.samestat(pipe, fd.stat()):
+                return
+        except FileNotFoundError:
+            continue
+    raise RuntimeError("nfsdcld 未打开当前 nfsd/cld 管道，请检查客户端跟踪状态")
+
+
+def verify(server):
+    """Read-only. A successful start of a forking daemon alone isn't health."""
+    units = states()
+    todo = pending(units)
+    require(not todo, "NFS 依赖未就绪 " + " ".join(todo) + "，请先执行 setup-nfs --check-only")
+    require(all((PIPE / d).is_dir() for d in ("nfs", "nfsd")),
+            f"{PIPE} 缺少 nfs 或 nfsd 通道目录")
+    check_tracker(units)
+    try:
+        run("rpcinfo", "-n", "2049", "-t", server, "100003", "4", stdout=sp.DEVNULL, timeout=10)
+    except (OSError, sp.SubprocessError) as exc:
+        raise RuntimeError(f"{server}:2049 NFSv4 RPC 探测失败，请检查 rpcinfo 和 nfs-server") from exc
+    print("NFSv4 RPC 2049、rpc_pipefs 挂载、nfsd/cld 管道和辅助服务通过", TRACKER, IDMAP, flush=True)
+
+
+def finish(server):
+    if IDMAP in pending():
+        run("systemctl", "is-active", "--quiet", "nfs-server", timeout=15)
+        print("启动 NFS 依赖", IDMAP, flush=True)
+        run("systemctl", "start", IDMAP, timeout=60)
+    # On Rocky the tracker may fork successfully then exit on a missing pipe.
+    time.sleep(1)
+    verify(server)
+''',
     'nfs_server.py': r'''"""Optional permanent NFSv4 server and default NFS CSI class. No network package downloads."""
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -3092,6 +3279,7 @@ import subprocess as sp
 from typing import Optional
 
 import nfs_disk as disk
+import nfs_rpc as rpc
 import offline as host
 import storage_check
 from offline import read, require, run
@@ -3114,6 +3302,7 @@ class Options:
     device: Optional[str]
     confirm: Optional[str]
     name: str
+    restart_if_idle: bool = False
 
 
 def arguments(parser):
@@ -3128,6 +3317,9 @@ def arguments(parser):
 
 
 def options(a, parser):
+    restart = getattr(a, "restart_nfs_if_idle", False)
+    if restart and (a.external_nfs or a.format_empty_disk or not a.data_disk):
+        parser.error("--restart-nfs-if-idle 仅限已有本地服务，不能搭配外部共享或格式化")
     params = (a.data_disk, a.nfs_mount_path, a.nfs_server_ip, a.storage_class, a.format_empty_disk)
     if "" in params:
         parser.error("NFS 参数不能为空")
@@ -3150,7 +3342,7 @@ def options(a, parser):
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
         parser.error("存储类名须为 1 到 63 个小写字母、数字或中划线，首尾不能为中划线")
     path = disk.validate_path(a.nfs_mount_path or SHARE, external=a.external_nfs)
-    return Options(a.master_ip, a.nfs_server_ip or a.master_ip, path, a.data_disk, a.format_empty_disk, name)
+    return Options(a.master_ip, a.nfs_server_ip or a.master_ip, path, a.data_disk, a.format_empty_disk, name, restart)
 
 
 def storage_class(o):
@@ -3251,6 +3443,17 @@ def check_server(o):
     require("+4.1" in Path("/proc/fs/nfsd/versions").read_text().split(), "未启用 NFSv4.1")
 
 
+def verify_managed():
+    """The local disk guard is installed only for a managed permanent server."""
+    if not os.path.lexists(UNIT):
+        return
+    require(disk.contents(UNIT) and disk.contents(EXPORT) and disk.contents(OVERRIDE),
+            "本机常驻 NFS 配置不完整，请用 setup-nfs --check-only 排查")
+    run("systemctl", "is-active", "--quiet", "nfs-server", timeout=15)
+    server = host.ipv4(read("nfsconf", "--get", "nfsd", "host"))
+    rpc.verify(server)
+
+
 def preflight(o, *, preview, fresh=False):
     if not o.device:
         with socket.create_connection((o.server, 2049), timeout=5):
@@ -3263,20 +3466,52 @@ def preflight(o, *, preview, fresh=False):
             "NFS 服务地址不在本机网卡，远端现有共享请用 --external-nfs")
     tools = "systemd-escape lsblk blkid wipefs findmnt mount udevadm modprobe systemctl ss"
     if not fresh:
-        tools += " rpc.nfsd rpc.mountd exportfs nfsconf"
+        tools += " rpc.nfsd rpc.mountd exportfs nfsconf rpcinfo"
     for cmd in tools.split():
         require(shutil.which(cmd), f"缺少 {cmd}，请核对系统工具、nfs-utils、xfsprogs")
     run("modprobe", "-n", "nfsd")
     run("findmnt", "--verify")
     device, _ = disk.inspect(o, preview=preview)
-    check_config(o, device.uuid)
+    active = check_config(o, device.uuid)
+    if not fresh:
+        # A bare machine may not have the offline nfs-utils RPM yet.
+        rpc.plan(active)
+        if o.restart_if_idle:
+            require(active and device.uuid, "--restart-nfs-if-idle 需要已挂载的本地数据盘和运行中的托管服务")
     return device
 
 
-def configure_server(o, device):
+def check_idle(o, device, uid):
+    """Repeat the read-only plan under the setup lock just before a restart."""
+    import cluster as c
+    current, nodes = c.guard(o.master)
+    require(current == uid and set(nodes) == {o.master}, "集群或节点清单变化，拒绝重启")
+    require(device.uuid and disk.inspect(o)[0] == device and check_config(o, device.uuid),
+            "磁盘身份或 NFS 服务变化，拒绝重启")
+    require(class_exists(o), "未找到匹配的默认 StorageClass，拒绝重启")
+    require(not c.get("pv")["items"] and not c.get("pvc", "-A")["items"],
+            "仍有 PV 或 PVC，拒绝重启")
+    require(not any(o.path.iterdir()), "共享目录非空，拒绝重启")
+    rpc.require_idle()
+    print("NFS 空闲检查通过，无 PV/PVC、目录数据、客户端、挂载和 2049 已建立连接", flush=True)
+
+
+def configure_server(o, device, uid):
     if check_config(o, device.uuid):
-        print("复用已有 NFS 服务，未改动磁盘、配置或服务", flush=True)
+        rpc.prepare()
+        restarted = False
+        if o.restart_if_idle and rpc.missing_pipe():
+            require(not set(rpc.pending()).difference({rpc.IDMAP}), "NFS 跟踪服务未就绪，拒绝重启")
+            check_idle(o, device, uid)
+            restarted = rpc.missing_pipe()
+        if restarted:
+            print("显式允许且缺少跟踪管道，仅重启空闲的 nfs-server 一次", flush=True)
+            run("systemctl", "try-restart", "nfs-server.service", timeout=120)
+            require(check_config(o, device.uuid), "重启后 NFS 未恢复")
+        rpc.finish(o.server)
+        print("复用数据盘和原配置，NFS 主服务" + ("已重启" if restarted else "未重启"), flush=True)
         return device.uuid
+    require(not o.restart_if_idle, "原有 NFS 主服务已停止，拒绝重新配置")
     uuid = disk.mount(o, device)
     if device.uuid:
         require(not any(o.path.iterdir()) or EXPORT.exists(), "目录在检查后新增数据，停止导出")
@@ -3296,10 +3531,12 @@ def configure_server(o, device):
     require(read("nfsconf", "--get", "nfsd", "host") == o.server and
             read("nfsconf", "--get", "nfsd", "vers3") == "n", "NFS 配置未生效")
     run("systemctl", "daemon-reload")
+    rpc.prepare()
     run("systemctl", "enable", "--now", "nfs-server")
     run("systemctl", "is-active", "nfs-server")
     run("systemctl", "is-enabled", "nfs-server")
     check_server(o)
+    rpc.finish(o.server)
     return uuid
 
 
@@ -3317,17 +3554,22 @@ def setup(o, *, preview=False, verify_rw=False, expected=None, cluster_uid=None,
         require(all(n["ready"] for n in nodes.values()) and c.components(nodes),
                 "请先检查节点、NFS CSI 驱动与各组件状态")
         existing = class_exists(o)
+        require(not o.restart_if_idle or existing, "--restart-nfs-if-idle 需要已有的匹配存储类")
         device = preflight(o, preview=preview)
         require(expected is None or device == expected, "数据盘与安装前检查不一致")
         details = {"NFS 共享": f"{o.server}:{o.path}", "默认存储类": o.name}
         if device:
             details["NFS 数据盘"] = f"{device.path}，{device.size} 字节"
         print(json.dumps(storage_class(o), ensure_ascii=False, indent=2), flush=True)
+        if o.restart_if_idle and rpc.missing_pipe():
+            check_idle(o, device, uid)
+            if preview:
+                print("正式执行时若仍缺少 nfsd/cld，将复核空闲状态并重启 NFS 主服务一次", flush=True)
         if preview:
             print("仅预检，未格式化、挂载、启用服务或创建存储类", flush=True)
             return details
         if device:
-            details["NFS 磁盘 UUID"] = configure_server(o, device)
+            details["NFS 磁盘 UUID"] = configure_server(o, device, uid)
         require(c.guard(o.master, base)[0] == uid, "创建存储类前集群 UID 变化")
         if not existing and not class_exists(o):
             c.kube("create", "-f", "-", input=json.dumps(storage_class(o)))
@@ -3337,6 +3579,9 @@ def setup(o, *, preview=False, verify_rw=False, expected=None, cluster_uid=None,
             storage_check.test(o.master, nodes, o.server, str(o.path), c.CONTROLLER, c.CONFIG,
                                permanent=o.name)
             details["存储"] += "，默认 PVC 动态创建、写入、重挂读取、归档及测试清理通过"
+            rpc.verify(o.server)
+        if o.device:
+            details["NFS 辅助服务"] = "rpc_pipefs、nfs-idmapd、nfsdcld、nfsd/cld 管道和 NFSv4 RPC 通过"
         print(details["存储"], flush=True)
         return details
 ''',
@@ -3761,6 +4006,7 @@ def verify(ip, tests=()):
     etcd(ip, nodes)
     wait_for("系统组件、DaemonSet 和 Metrics API", lambda: components(nodes), 300)
     host.check_images()
+    nfs_server.verify_managed()
     if k9s_tool.TARGET.is_file() and not k9s_tool.TARGET.is_symlink() and \
             host.digest(k9s_tool.TARGET) == k9s_tool.BINARY_SHA:
         k9s_tool.verify_binary(k9s_tool.TARGET)
@@ -4133,9 +4379,11 @@ def cli():
         if name in ("check", "install", "setup-nfs"):
             nfs_server.arguments(sub)
         if name == "setup-nfs":
+            sub.add_argument("--restart-nfs-if-idle", action="store_true",
+                             help="仅已有托管服务缺少 nfsd/cld 时，允许在确认无卷、数据和客户端后重启 NFS 一次")
             mode = sub.add_mutually_exclusive_group()
-            mode.add_argument("--check-only", "--plan", action="store_true", help="只读核对当前单机和存储计划")
-            mode.add_argument("--verify-rw", action="store_true", help="对现有本机默认存储类复验动态 PVC 和归档")
+            mode.add_argument("--check-only", "--plan", action="store_true", help="只读核对单机、存储及 RPC 辅助服务修复计划")
+            mode.add_argument("--verify-rw", action="store_true", help="补齐本机 NFS 依赖，复验默认 PVC 写入、重挂和归档")
         if name in ("check", "install"):
             sub.add_argument("--offline-dir", type=Path,
                              help="单机首装或预检，扫描四个本地分包和同名 .sha256。安装后保留任务目录中的 sealos-kit/")

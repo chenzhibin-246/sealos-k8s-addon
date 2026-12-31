@@ -9,10 +9,10 @@ import subprocess as sp
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock, patch, call
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cluster
 import nfs_disk as disk
 import nfs_server as nfs
@@ -70,6 +70,10 @@ class StorageCLI(unittest.TestCase):
                 (o.master, o.server, str(o.path), o.name), (MASTER, MASTER, nfs.SHARE, "nfs-client")
             )
             self.assertTrue(setup.call_args.kwargs["preview"])
+            self.assertFalse(o.restart_if_idle)
+            self.parse("setup-nfs", "--data-disk", DEV, "--restart-nfs-if-idle", "--verify-rw")
+            self.assertTrue(setup.call_args.args[0].restart_if_idle)
+            self.assertTrue(setup.call_args.kwargs["verify_rw"])
             self.parse(
                 "setup-nfs", "--external-nfs", "--nfs-server-ip", SECOND, "--nfs-mount-path", "/shared"
             )
@@ -89,6 +93,10 @@ class StorageCLI(unittest.TestCase):
             ["setup-nfs", "--data-disk", DEV, "--storage-class", "bad:name"],
             ["setup-nfs", "--data-disk", DEV, "--format-empty-disk", ""],
             ["setup-nfs", "--data-disk", DEV, "--verify-rw", "--plan"],
+            ["setup-nfs", "--external-nfs", "--nfs-server-ip", SECOND, "--nfs-mount-path", "/data",
+             "--restart-nfs-if-idle"],
+            ["setup-nfs", "--data-disk", DEV, "--format-empty-disk", "SN1", "--restart-nfs-if-idle"],
+            ["install", "--offline-dir", "/opt/offline", "--data-disk", DEV, "--restart-nfs-if-idle"],
             ["install", "--data-disk", DEV],
             ["install", "--offline-dir", "/opt/media", "--data-disk", ""],
             ["check", "--format-empty-disk", "abc"],
@@ -109,7 +117,7 @@ class StorageCLI(unittest.TestCase):
     def test_standalone_file_validates_without_checkout_or_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             entry = Path(tmp) / "k8s.py"
-            entry.write_bytes((ROOT / "k8s.py").read_bytes())
+            entry.write_bytes((Path(__file__).resolve().parents[1] / "k8s.py").read_bytes())
             for command in (["setup-nfs"], ["install", "--offline-dir", "/opt/media"]):
                 r = sp.run(
                     [
@@ -476,11 +484,15 @@ class PermanentStorage(unittest.TestCase):
     def test_existing_class_and_service_no_restart(self):
         with (
             patch.object(nfs, "check_config", return_value=True),
+            patch.object(nfs.rpc, "prepare") as prepare,
+            patch.object(nfs.rpc, "finish") as finish,
             patch.object(nfs, "run") as run,
             patch.object(disk, "mount") as mount,
             patch.object(disk, "write_config") as write,
         ):
-            self.assertEqual(nfs.configure_server(OPT, USED), UUID)
+            self.assertEqual(nfs.configure_server(OPT, USED, "c1"), UUID)
+        prepare.assert_called_once_with()
+        finish.assert_called_once_with(OPT.server)
         run.assert_not_called()
         mount.assert_not_called()
         write.assert_not_called()
@@ -489,6 +501,8 @@ class PermanentStorage(unittest.TestCase):
         conf = "[nfsd]\n# host=\n\n# vers3=y\nrdma=y\nrdma-port=20049\n[statd]\nrdma=y\n"
         with (
             patch.object(nfs, "check_config", return_value=False),
+            patch.object(nfs.rpc, "prepare") as prepare,
+            patch.object(nfs.rpc, "finish") as finish,
             patch.object(nfs, "run") as run,
             patch.object(disk, "mount", return_value=UUID),
             patch.object(nfs, "check_server") as verify,
@@ -498,7 +512,9 @@ class PermanentStorage(unittest.TestCase):
             ),
             patch.object(disk, "write_config") as write,
         ):
-            self.assertEqual(nfs.configure_server(OPT, BLANK), UUID)
+            self.assertEqual(nfs.configure_server(OPT, BLANK, "c1"), UUID)
+        prepare.assert_called_once_with()
+        finish.assert_called_once_with(OPT.server)
         self.assertEqual(write.call_args_list[0].args[2], conf.replace("rdma=y", "#rdma=y", 1))
         self.assertEqual(
             {x.args[0] for x in write.call_args_list},
@@ -506,6 +522,65 @@ class PermanentStorage(unittest.TestCase):
         )
         self.assertIn(call("systemctl", "enable", "--now", "nfs-server"), run.call_args_list)
         verify.assert_called_once_with(OPT)
+
+    def test_restart_only_if_opted_in_missing_pipe_and_idle(self):
+        opts = replace(OPT, confirm=None, restart_if_idle=True)
+        self.mock(patch.object(nfs, "check_config", return_value=True))
+        self.mock(patch.object(nfs.rpc, "prepare"))
+        self.mock(patch.object(nfs.rpc, "finish"))
+        self.mock(patch.object(nfs.rpc, "pending", return_value=[]))
+        idle = self.mock(patch.object(nfs, "check_idle"))
+        run = self.mock(patch.object(nfs, "run"))
+        pipe = self.mock(patch.object(nfs.rpc, "CLD", self.root / "cld"))
+        nfs.configure_server(OPT, USED, "c1")
+        idle.assert_not_called()
+        os.mkfifo(pipe)
+        nfs.configure_server(opts, USED, "c1")
+        idle.assert_not_called()
+        pipe.unlink()
+        idle.side_effect = RuntimeError("busy")
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            nfs.configure_server(opts, USED, "c1")
+        run.assert_not_called()
+        idle.side_effect = None
+        nfs.configure_server(opts, USED, "c1")
+        idle.assert_called_with(opts, USED, "c1")
+        run.assert_called_once_with("systemctl", "try-restart", "nfs-server.service", timeout=120)
+
+    def test_idle_requires_same_cluster_disk_class_and_empty_share(self):
+        o = replace(OPT, path=self.root, confirm=None, restart_if_idle=True)
+        guard = self.mock(patch.object(cluster, "guard", return_value=("c1", {MASTER: {}})))
+        inspect = self.mock(patch.object(disk, "inspect", return_value=(USED, MOUNT)))
+        self.mock(patch.object(nfs, "check_config", return_value=True))
+        found = self.mock(patch.object(nfs, "class_exists", return_value=True))
+        get = self.mock(patch.object(cluster, "get", return_value={"items": []}))
+        clients = self.mock(patch.object(nfs.rpc, "require_idle"))
+        with self.assertRaisesRegex(RuntimeError, "集群"):
+            nfs.check_idle(o, USED, "changed")
+        guard.return_value = ("c1", {MASTER: {}, SECOND: {}})
+        with self.assertRaisesRegex(RuntimeError, "节点"):
+            nfs.check_idle(o, USED, "c1")
+        guard.return_value = ("c1", {MASTER: {}})
+        inspect.return_value = (BLANK, MOUNT)
+        with self.assertRaisesRegex(RuntimeError, "磁盘"):
+            nfs.check_idle(o, USED, "c1")
+        inspect.return_value = (USED, MOUNT)
+        found.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "StorageClass"):
+            nfs.check_idle(o, USED, "c1")
+        found.return_value = True
+        for kind in ("pv", "pvc"):
+            get.side_effect = lambda k, *a: {"items": [{}] if k == kind else []}
+            with self.assertRaisesRegex(RuntimeError, "PV"):
+                nfs.check_idle(o, USED, "c1")
+        get.side_effect = None
+        (self.root / "data").touch()
+        with self.assertRaisesRegex(RuntimeError, "非空"):
+            nfs.check_idle(o, USED, "c1")
+        clients.assert_not_called()
+        (self.root / "data").unlink()
+        nfs.check_idle(o, USED, "c1")
+        clients.assert_called_once()
 
     def setup_flow(self):
         nodes = {MASTER: dict(ready=True, role="master", name="controller")}
@@ -518,6 +593,7 @@ class PermanentStorage(unittest.TestCase):
         self.exists = self.mock(patch.object(nfs, "class_exists", return_value=True))
         self.pre = self.mock(patch.object(nfs, "preflight", return_value=USED))
         self.configure = self.mock(patch.object(nfs, "configure_server", return_value=UUID))
+        self.rpc_check = self.mock(patch.object(nfs.rpc, "verify"))
         self.io = self.mock(patch.object(storage_check, "test"))
         self.create = self.mock(patch.object(cluster, "kube"))
 
@@ -525,11 +601,49 @@ class PermanentStorage(unittest.TestCase):
         self.setup_flow()
         nfs.setup(OPT, preview=True)
         self.configure.assert_not_called()
+        self.rpc_check.assert_not_called()
         nfs.setup(OPT)
         self.io.assert_not_called()
         self.create.assert_not_called()
         nfs.setup(OPT, verify_rw=True)
         self.assertEqual(self.io.call_args.kwargs, {"permanent": OPT.name})
+
+    def test_restart_preview_guards_and_busy_refusal_before_start(self):
+        self.setup_flow()
+        o = replace(OPT, confirm=None, restart_if_idle=True)
+        self.mock(patch.object(nfs.rpc, "missing_pipe", return_value=True))
+        idle = self.mock(patch.object(nfs, "check_idle"))
+        nfs.setup(o, preview=True)
+        idle.assert_called_once_with(o, USED, "c1")
+        idle.side_effect = RuntimeError("busy")
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            nfs.setup(o, verify_rw=True)
+        self.exists.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "已有的匹配存储类"):
+            nfs.setup(o)
+        self.configure.assert_not_called()
+        self.create.assert_not_called()
+        self.io.assert_not_called()
+
+    def test_failed_final_rpc_probe_must_fail_storage_stage(self):
+        self.setup_flow()
+        self.rpc_check.side_effect = RuntimeError("lost pipe")
+        with self.assertRaisesRegex(RuntimeError, "lost pipe"):
+            nfs.setup(OPT, verify_rw=True)
+        self.io.assert_called_once()
+
+    def test_restart_skipped_if_pipe_returns_during_idle_check(self):
+        o = replace(OPT, confirm=None, restart_if_idle=True)
+        self.mock(patch.object(nfs, "check_config", return_value=True))
+        self.mock(patch.object(nfs.rpc, "prepare"))
+        self.mock(patch.object(nfs.rpc, "pending", return_value=[]))
+        self.mock(patch.object(nfs.rpc, "missing_pipe", side_effect=[True, False]))
+        self.mock(patch.object(nfs, "check_idle"))
+        finish = self.mock(patch.object(nfs.rpc, "finish"))
+        run = self.mock(patch.object(nfs, "run"))
+        nfs.configure_server(o, USED, "c1")
+        finish.assert_called_once_with(MASTER)
+        run.assert_not_called()
 
     def test_new_class_runs_real_path_but_never_owns_existing_storage(self):
         self.setup_flow()
@@ -538,6 +652,8 @@ class PermanentStorage(unittest.TestCase):
         self.create.assert_called_once_with("create", "-f", "-", input=json.dumps(nfs.storage_class(OPT)))
         self.io.assert_called_once()
         self.assertEqual(details["NFS 磁盘 UUID"], UUID)
+        self.assertIn("nfsdcld", details["NFS 辅助服务"])
+        self.rpc_check.assert_called_once_with(MASTER)
         self.assertIn("重挂", details["存储"])
 
     def test_external_does_not_configure_server_or_probe_disk(self):
@@ -546,6 +662,7 @@ class PermanentStorage(unittest.TestCase):
         self.exists.side_effect = [False, False, True]
         nfs.setup(self.foreign)
         self.configure.assert_not_called()
+        self.rpc_check.assert_not_called()
         self.io.assert_not_called()
         self.assertNotIn("mountPermissions", self.create.call_args.kwargs["input"])
 

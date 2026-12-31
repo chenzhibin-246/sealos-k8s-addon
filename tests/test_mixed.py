@@ -163,8 +163,11 @@ class Mixed(unittest.TestCase):
         with patch.object(c, "guard", return_value=("uid", NODES)), \
                 patch.object(c, "kube", return_value="ok"), patch.object(c, "tls_ready", return_value=True), \
                 patch.object(c, "etcd"), patch.object(c, "wait_for"), patch.object(h, "check_images"), \
+                patch.object(c.nfs_server, "verify_managed") as check_storage, \
+                patch.object(c.k9s_tool, "TARGET", self.kit / "missing-k9s"), \
                 patch.object(c, "smoke") as smoke:
             c.verify(FIRST, [IP])
+            check_storage.assert_called_once_with()
             self.assertEqual([x.args for x in smoke.call_args_list],
                              [(FIRST, NODES, IP), (FIRST, NODES, FIRST, IP)])
 
