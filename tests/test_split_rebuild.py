@@ -111,7 +111,7 @@ class SplitRebuild(unittest.TestCase):
 
     def test_release_catalog_in_entry_contains_archives_only(self):
         files = runpy.run_path(str(ROOT / "k8s.py"))["FILES"]
-        for tag in ("v1.8.0", "v1.8.1", "v1.9.0", "v1.10.0"):
+        for tag in ("v1.8.0", "v1.8.1", "v1.9.0", "v1.10.0", "v1.10.1"):
             with self.subTest(tag=tag):
                 published = media.pins(tag, ROOT / "releases" / tag / "SHA256SUMS")
                 self.assertEqual(len(published), 4)

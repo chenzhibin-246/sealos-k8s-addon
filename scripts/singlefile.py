@@ -42,8 +42,8 @@ Kubernetes 离线部署与维护    |    所有操作都用 python3 k8s.py
   增加 Worker       add-worker     python3 k8s.py add-worker --master-ip 192.168.7.10 --ips 192.168.7.20
   增加 Master       add-master     python3 k8s.py add-master --master-ip 192.168.7.10 --ips 192.168.7.11 192.168.7.12
   联网获取分包      download       用 --asset 指定文件名，同时提供版本和可信的 SHA256
-  分包自动备料      fresh          --split-release v1.10.0，可用 --source-on-worker 指定 Worker 联网
-  已有双节点重建    roundtrip      --split-release v1.10.0 或 --offline-dir，核对两个 UID 后清理并执行 15 阶段首装
+  分包自动备料      fresh          --split-release v1.10.1，可用 --source-on-worker 指定 Worker 联网
+  已有双节点重建    roundtrip      --split-release v1.10.1 或 --offline-dir，核对两个 UID 后清理并执行 15 阶段首装
   本地四分包清理    reset          --offline-dir /opt/offline --master-ip 192.168.7.10 --plan
   单机再加节点      roundtrip      --offline-dir /opt/offline --single-then-expand，先加 --plan 预检
   双机扩容验收      add-worker     --isolate --test-nfs，自动记录 UID、K9s、跨节点读写并生成报告
